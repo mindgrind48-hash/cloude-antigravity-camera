@@ -88,7 +88,10 @@ struct OverlayItem {
         if (kind == OVL_IMAGE) {
             if (imagePath.empty()) return false;
             int iw = 0, ih = 0, ic = 0;
-            unsigned char* data = stbi_load(imagePath.c_str(), &iw, &ih, &ic, 4);
+            FILE* fp = _wfopen(js::Utf8ToWide(imagePath).c_str(), L"rb");
+            if (!fp) return false;
+            unsigned char* data = stbi_load_from_file(fp, &iw, &ih, &ic, 4);
+            fclose(fp);
             if (!data || iw <= 0 || ih <= 0) return false;
             float maxW = 240.0f * scale;
             float sc = (iw > maxW) ? (maxW / iw) : scale;
