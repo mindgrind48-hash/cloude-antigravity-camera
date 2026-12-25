@@ -1,0 +1,72 @@
+import Foundation
+
+var passed = 0
+var failed = 0
+
+func check(_ cond: Bool, _ msg: String) {
+    if cond {
+        passed += 1
+    } else {
+        fputs("FAIL: \(msg)\n", stderr)
+        failed += 1
+    }
+}
+
+// 1. ColorProfile honesty & backward compat
+check(ColorProfile.allCases.contains(.hdr), "Standard non-Log HDR profile present")
+check(!ColorProfile.allCases.contains(where: { $0.rawValue == "dv" }), "No fake Dolby Vision 8.4 live option")
+let dvParsed = ColorProfile.fromWire("dv")
+check(dvParsed.profile == .hlg && dvParsed.note != nil, "Legacy dv maps honestly to HLG with note")
+check(!ColorProfile.srgb.is10Bit, "sRGB is 8-bit")
+check(ColorProfile.hlg.is10Bit && ColorProfile.log.is10Bit && ColorProfile.log2.is10Bit, "HLG/Log/Log2 are 10-bit")
+
+// 2. Encoder 10-bit depth decoupled from rawPassthrough
+check(CaptureCapabilityRules.resolveEncoder10Bit(codec: .hevc, colorProfile: .log, lowestLatency: false, captureIs10Bit: true),
+      "Apple Log uses 10-bit HEVC Main10 even without rawPassthrough")
+check(CaptureCapabilityRules.resolveEncoder10Bit(codec: .hevc, colorProfile: .log2, lowestLatency: false, captureIs10Bit: true),
+      "Apple Log 2 uses 10-bit HEVC Main10")
+check(CaptureCapabilityRules.resolveEncoder10Bit(codec: .hevc, colorProfile: .hlg, lowestLatency: false, captureIs10Bit: true),
+      "HLG uses 10-bit HEVC Main10")
+check(!CaptureCapabilityRules.resolveEncoder10Bit(codec: .h264, colorProfile: .log, lowestLatency: false, captureIs10Bit: true),
+      "H.264 cannot use HEVC Main10")
+check(!CaptureCapabilityRules.resolveEncoder10Bit(codec: .hevc, colorProfile: .log, lowestLatency: true, captureIs10Bit: true),
+      "Lowest latency stays 8-bit")
+
+// 3. Crop geometry fallback for Cinematic + Wide/Vertical/Square/4:3/3:4 (even dimensions!)
+let aspects: [Double] = [16.0/9.0, 9.0/16.0, 1.0, 4.0/3.0, 3.0/4.0]
+for (bw, bh) in [(1920, 1080), (1080, 1920), (1440, 1440)] {
+    for a in aspects {
+        if let cr = CaptureCapabilityRules.computeCropRect(width: bw, height: bh, aspect: a) {
+            check((cr.width & 1) == 0 && (cr.height & 1) == 0, "Even dims for \(bw)x\(bh) aspect \(a)")
+            check(cr.x >= 0 && cr.y >= 0 && cr.x + cr.width <= bw && cr.y + cr.height <= bh, "In-bounds crop")
+        }
+    }
+}
+
+// 4. Aperture clamping (default f/2.0)
+check(CaptureCapabilityRules.clampedAperture(requested: 2.0, min: 1.4, max: 16.0) == 2.0, "Default f/2.0 kept when in range")
+check(CaptureCapabilityRules.clampedAperture(requested: 2.0, min: 2.8, max: 16.0) == 2.8, "Clamps up to min f/2.8")
+check(CaptureCapabilityRules.clampedAperture(requested: 2.0, min: 1.4, max: 1.8) == 1.8, "Clamps down to max f/1.8")
+
+// 5. Capability filtering + 30+ consecutive profile transition stress test
+let caps = CaptureCapabilityRules.compatibleProfiles(
+    hasSRGB: true, hasVideoHDR: true, hasHLG: true, hasAppleLog: true, hasAppleLog2: false,
+    lowestLatency: false, contextLabel: "Front 1080p@30"
+)
+check(caps.profiles.contains(.hdr) && caps.profiles.contains(.log) && !caps.profiles.contains(.log2),
+      "Exact format-level profile availability")
+check(caps.notes["log2"] != nil, "Missing log2 includes explicit reason")
+
+let seq: [ColorProfile] = [.srgb, .hdr, .srgb, .log, .log2, .srgb, .hlg, .hdr, .log, .srgb]
+for round in 0..<4 {
+    for target in seq {
+        let r = CaptureCapabilityRules.selectEffectiveProfile(wanted: target, available: caps.profiles)
+        check(caps.profiles.contains(r.effective), "Round \(round) \(target.rawValue) resolves to valid profile")
+        if target == .log2 {
+            check(r.didFallback && r.effective == .log, "log2 cleanly falls back to log when unavailable")
+        }
+    }
+}
+
+print("CloudeCam iOS capability tests: \(passed) passed, \(failed) failed")
+if failed > 0 { exit(1) }

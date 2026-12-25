@@ -2,6 +2,10 @@ name: iOS build
 
 on:
   push:
+    branches: ['main', 'fix/cloudecam-studio-preview-hdr-cinematic']
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  pull_request:
+    branches: ['main']
     paths: ['ios/**', '.github/workflows/ios.yml']
   workflow_dispatch:
 
@@ -19,6 +23,11 @@ jobs:
           ls /Applications | grep -i xcode || true
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Run iOS Capability & Color Logic Tests
+        run: |
+          swiftc -O ios/CloudeCam/Protocol.swift ios/Tests/CapabilityTests.swift -o /tmp/cap_tests
+          /tmp/cap_tests
 
       - name: Install XcodeGen (prebuilt binary)
         run: |
@@ -39,7 +48,7 @@ jobs:
           xcodebuild -project CloudeCam.xcodeproj -scheme CloudeCam \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" \
             build | tee build.log | tail -n 80
 
       - name: Package ipa
@@ -48,6 +57,7 @@ jobs:
           rm -rf Payload && mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/CloudeCam.app Payload/
           zip -qr CloudeCam-unsigned.ipa Payload
+          ls -lh CloudeCam-unsigned.ipa
 
       - uses: actions/upload-artifact@v7
         with:
@@ -55,7 +65,7 @@ jobs:
           path: ios/CloudeCam-unsigned.ipa
 
       - name: Publish to the 'latest' release
-        if: github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

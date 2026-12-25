@@ -52,3 +52,28 @@ target_link_libraries(CloudeCam PRIVATE
     mf mfplat mfreadwrite mfuuid mfsensorgroup wmcodecdspuuid
     ws2_32 ole32 shell32 user32 gdi32 advapi32 uuid dnsapi iphlpapi dwmapi comdlg32 winmm avrt
 )
+
+# Regression unit tests (run via ctest)
+enable_testing()
+add_executable(cloudecam_tests
+    tests/cloudecam_tests.cpp
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+)
+target_include_directories(cloudecam_tests PRIVATE src ${imgui_SOURCE_DIR} ${STB_DIR})
+target_link_libraries(cloudecam_tests PRIVATE ws2_32 user32 gdi32 shell32)
+add_test(NAME cloudecam_tests COMMAND cloudecam_tests)
+
+# Test-only CI UI screenshot harness (uses D3D11 WARP + production studio_ui.h; NOT shipped)
+add_executable(cloudecam_ui_shot
+    tests/ui_screenshots.cpp
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
+)
+target_include_directories(cloudecam_ui_shot PRIVATE src ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends ${STB_DIR})
+target_link_libraries(cloudecam_ui_shot PRIVATE d3d11 dxgi d3dcompiler ws2_32 user32 gdi32 shell32)

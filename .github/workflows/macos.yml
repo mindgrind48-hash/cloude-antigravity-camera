@@ -2,6 +2,10 @@ name: macOS build
 
 on:
   push:
+    branches: ['main', 'fix/cloudecam-studio-preview-hdr-cinematic']
+    paths: ['macos/**', '.github/workflows/macos.yml']
+  pull_request:
+    branches: ['main']
     paths: ['macos/**', '.github/workflows/macos.yml']
   workflow_dispatch:
 
@@ -40,6 +44,7 @@ jobs:
           APP=build/Build/Products/Release/CloudeCamMac.app
           codesign --force --deep -s - "$APP"
           ditto -c -k --keepParent "$APP" CloudeCam-macOS.zip
+          ls -lh CloudeCam-macOS.zip
 
       - uses: actions/upload-artifact@v7
         with:
@@ -47,7 +52,7 @@ jobs:
           path: macos/CloudeCam-macOS.zip
 
       - name: Publish to the 'latest' release
-        if: github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
