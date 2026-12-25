@@ -921,7 +921,7 @@ inline void RenderStudioUI(StudioUIContext& u) {
         ImGui::SetCursorPosX(12.0f * uiScale);
         ImVec2 icCenter(barMin.x + 25.0f * uiScale, cy);
         icons::Draw(dl, icons::Kind::Aperture, icCenter, 24.0f * uiScale, IM_COL32(72, 148, 255, 255));
-        float titleH = (u.fonts && u.fonts->title) ? u.fonts->title->FontSize : ImGui::GetTextLineHeight();
+        float titleH = (u.fonts && u.fonts->title) ? (21.0f * uiScale) : ImGui::GetTextLineHeight();
         ImGui::SetCursorPos(ImVec2(44.0f * uiScale, (topH - titleH) * 0.5f));
         if (u.fonts && u.fonts->title) ImGui::PushFont(u.fonts->title);
         ImGui::TextColored(ImVec4(0.97f, 0.98f, 1.0f, 1.0f), "CloudeCam");

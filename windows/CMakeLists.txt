@@ -19,18 +19,31 @@ FetchContent_MakeAvailable(imgui)
 
 set(STB_DIR "${CMAKE_BINARY_DIR}/stb")
 file(MAKE_DIRECTORY "${STB_DIR}")
-if(NOT EXISTS "${STB_DIR}/stb_image.h")
-    file(DOWNLOAD
-        "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_image.h"
-        "${STB_DIR}/stb_image.h"
-        TLS_VERIFY ON)
-endif()
-if(NOT EXISTS "${STB_DIR}/stb_image_write.h")
-    file(DOWNLOAD
-        "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_image_write.h"
-        "${STB_DIR}/stb_image_write.h"
-        TLS_VERIFY ON)
-endif()
+function(fetch_stb_header fname url)
+    set(dest "${STB_DIR}/${fname}")
+    if(EXISTS "${dest}")
+        file(SIZE "${dest}" fsz)
+        if(fsz LESS 10000)
+            file(REMOVE "${dest}")
+        endif()
+    endif()
+    if(NOT EXISTS "${dest}")
+        file(DOWNLOAD "${url}" "${dest}" TLS_VERIFY ON TIMEOUT 30 STATUS dl_status)
+        list(GET dl_status 0 dl_code)
+        list(GET dl_status 1 dl_msg)
+        if(NOT dl_code EQUAL 0)
+            file(REMOVE "${dest}")
+            message(FATAL_ERROR "Failed to download ${fname}: ${dl_msg}")
+        endif()
+        file(SIZE "${dest}" fsz)
+        if(fsz LESS 10000)
+            file(REMOVE "${dest}")
+            message(FATAL_ERROR "Downloaded ${fname} is unexpectedly small (${fsz} bytes)")
+        endif()
+    endif()
+endfunction()
+fetch_stb_header("stb_image.h" "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_image.h")
+fetch_stb_header("stb_image_write.h" "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_image_write.h")
 
 add_library(cloudecam_vcam SHARED vcam/vcam_source.cpp vcam/vcam.def)
 target_include_directories(cloudecam_vcam PRIVATE src)
