@@ -63,6 +63,7 @@ public:
     int timeoutSec = 60;
 
     void Reset(double nowSec) {
+        initialized_ = true;
         lastInputSec_ = nowSec;
         idlePaused_ = false;
         manualPaused_ = false;
@@ -73,11 +74,12 @@ public:
         enabled = enable;
         timeoutSec = std::clamp(timeoutSeconds, 5, 3600);
         if (!enabled) idlePaused_ = false;
-        if (lastInputSec_ <= 0.0) lastInputSec_ = nowSec;
+        if (!initialized_) { initialized_ = true; lastInputSec_ = nowSec; }
     }
 
     /// Returns true if preview resumed from idle pause on this event.
     bool NotifyInteraction(double nowSec) {
+        initialized_ = true;
         lastInputSec_ = nowSec;
         if (idlePaused_) {
             idlePaused_ = false;
@@ -110,7 +112,7 @@ public:
 
     /// Evaluates idle timeout. Returns true if state changed this tick.
     bool Tick(double nowSec) {
-        if (lastInputSec_ <= 0.0) { lastInputSec_ = nowSec; return false; }
+        if (!initialized_) { initialized_ = true; lastInputSec_ = nowSec; return false; }
         if (!enabled || manualPaused_) {
             if (idlePaused_) { idlePaused_ = false; return true; }
             return false;
@@ -123,7 +125,7 @@ public:
     }
 
     double IdleElapsedSec(double nowSec) const {
-        if (lastInputSec_ <= 0.0) return 0.0;
+        if (!initialized_) return 0.0;
         return std::max(0.0, nowSec - lastInputSec_);
     }
 
@@ -138,6 +140,7 @@ public:
     }
 
 private:
+    bool initialized_ = false;
     double lastInputSec_ = 0.0;
     bool idlePaused_ = false;
     bool manualPaused_ = false;

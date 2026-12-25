@@ -155,6 +155,11 @@ static void TestIdlePauseController() {
     CHECK(idle.IsPaused() && idle.IsManualPaused(), "Manual pause active");
     idle.SetManualPause(false, 1005.0);
     CHECK(!idle.IsPaused(), "Manual resume clears pause");
+
+    // Zero timestamp at startup MUST still trigger idle pause at 60s
+    IdlePauseController idleZero;
+    idleZero.Configure(true, 60, 0.0);
+    CHECK(idleZero.Tick(60.0) && idleZero.IsIdlePaused(), "Idle pause works when initialized at t=0.0");
 }
 
 static void TestJsonParser() {

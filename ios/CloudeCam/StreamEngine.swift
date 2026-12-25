@@ -561,14 +561,21 @@ final class StreamEngine: ObservableObject {
         if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
     }
 
+    private static var activeScreen: UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.screen
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen
+    }
+
     private func setDim(_ on: Bool) {
         if on {
             if !isBrightnessZeroed {
-                let cur = UIScreen.main.brightness
+                let cur = Self.activeScreen?.brightness ?? 0.5
                 if cur > 0.05 { savedBrightness = cur }
                 isBrightnessZeroed = true
             }
-            UIScreen.main.brightness = 0
+            Self.activeScreen?.brightness = 0
         } else {
             restoreBrightnessTemporarily()
         }
@@ -577,7 +584,7 @@ final class StreamEngine: ObservableObject {
     private func restoreBrightnessTemporarily() {
         guard isBrightnessZeroed else { return }
         isBrightnessZeroed = false
-        UIScreen.main.brightness = max(0.1, savedBrightness)
+        Self.activeScreen?.brightness = max(0.1, savedBrightness)
     }
 
     func resetDefaults() {

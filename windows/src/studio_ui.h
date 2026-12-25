@@ -135,8 +135,8 @@ inline void DrawTabButtonRow(StudioUIContext& u, float uiScale) {
         { "Presets", icons::Kind::Presets }
     };
     float avail = ImGui::GetContentRegionAvail().x;
-    float gap = 5.0f * uiScale;
-    float bw = std::max(44.0f * uiScale, (avail - gap * 6.0f) / 7.0f);
+    float gap = 4.0f * uiScale;
+    float bw = std::max(28.0f * uiScale, (avail - gap * 6.0f) / 7.0f);
     float bh = 50.0f * uiScale;
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
@@ -158,14 +158,13 @@ inline void DrawTabButtonRow(StudioUIContext& u, float uiScale) {
         ImVec2 rMax = ImGui::GetItemRectMax();
         float cx = (rMin.x + rMax.x) * 0.5f;
         ImU32 fg = sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(190, 198, 214, 230);
-        icons::Draw(dl, tabs[i].icon, ImVec2(cx, rMin.y + bh * 0.36f), 19.0f * uiScale, fg);
-        if (bw >= 50.0f * uiScale) {
-            // Draw slightly smaller clean label if tight
+        bool showLbl = (bw >= 44.0f * uiScale);
+        icons::Draw(dl, tabs[i].icon, ImVec2(cx, showLbl ? (rMin.y + bh * 0.35f) : ((rMin.y + rMax.y) * 0.5f)), 18.0f * uiScale, fg);
+        if (showLbl) {
             ImVec2 tsz = ImGui::CalcTextSize(tabs[i].name);
             if (tsz.x <= bw - 4.0f * uiScale) {
                 dl->AddText(ImVec2(cx - tsz.x * 0.5f, rMax.y - tsz.y - 5.0f * uiScale), fg, tabs[i].name);
             } else {
-                // Shortened label fallback on very narrow inspector
                 char shortLbl[5]; snprintf(shortLbl, sizeof(shortLbl), "%.3s", tabs[i].name);
                 ImVec2 ssz = ImGui::CalcTextSize(shortLbl);
                 dl->AddText(ImVec2(cx - ssz.x * 0.5f, rMax.y - ssz.y - 5.0f * uiScale), fg, shortLbl);
@@ -239,6 +238,22 @@ inline void DrawDiagnosticsPanel(StudioUIContext& u, float uiScale) {
     }
 }
 
+inline bool CleanSliderFloat(const char* label, float* v, float vMin, float vMax, const char* fmt = "%.2f", float uiScale = 1.0f) {
+    char valTxt[64];
+    snprintf(valTxt, sizeof(valTxt), fmt, *v);
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(0.0f, 0.0f);
+    ImVec2 vsz = ImGui::CalcTextSize(valTxt);
+    float curX = ImGui::GetCursorPosX();
+    float avail = ImGui::GetContentRegionAvail().x;
+    float targetX = curX + std::max(10.0f * uiScale, avail - vsz.x - 4.0f * uiScale);
+    ImGui::SetCursorPosX(targetX);
+    ImGui::TextColored(ImVec4(0.68f, 0.78f, 0.96f, 1.0f), "%s", valTxt);
+    ImGui::SetNextItemWidth(-4.0f * uiScale);
+    std::string id = std::string("##sld_") + label;
+    return ImGui::SliderFloat(id.c_str(), v, vMin, vMax, "");
+}
+
 inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
     const std::string& stJson = u.stateJson;
     const bool linked = u.linked;
@@ -248,6 +263,7 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
     DrawTabButtonRow(u, uiScale);
 
     ImGui::BeginChild("InspectorScroll", ImVec2(0, 0), false);
+    ImGui::PushItemWidth(std::max(100.0f * uiScale, ImGui::GetContentRegionAvail().x * 0.54f));
 
     // ===================== 1. CAMERA =====================
     if (u.activeTab == 0) {
@@ -353,7 +369,7 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
 
         float zMin = js::Float(stJson, "zMin", 0.5f), zMax = js::Float(stJson, "zMax", 10.0f);
         float z = js::Float(stJson, "zoom", 1.0f);
-        if (ImGui::SliderFloat("Zoom", &z, zMin, zMax, "%.2fx")) sendSet("zoom", std::to_string(z));
+        if (CleanSliderFloat("Zoom", &z, zMin, zMax, "%.2fx", uiScale)) sendSet("zoom", std::to_string(z));
         for (float zp : {0.5f, 1.0f, 2.0f, 3.0f, 5.0f}) {
             char b[16]; snprintf(b, sizeof(b), zp < 1 ? "0.5x" : "%.0fx", zp);
             if (ImGui::Button(b, ImVec2(48.0f * uiScale, 0))) sendSet("zoom", std::to_string(std::clamp(zp, zMin, zMax)));
@@ -362,7 +378,7 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
 
         DrawSectionHeading("Exposure, Focus & Hardware", u.fonts);
         float torch = js::Float(stJson, "torchPct", 0);
-        if (ImGui::SliderFloat("Flash / Torch", &torch, 0, 100, "%.0f%%")) sendSet("torchPct", std::to_string(torch));
+        if (CleanSliderFloat("Flash / Torch", &torch, 0, 100, "%.0f%%", uiScale)) sendSet("torchPct", std::to_string(torch));
         bool ll = js::Bool(stJson, "lowLight", true);
         if (ImGui::Checkbox("Low-light boost", &ll)) sendSet("lowLight", ll ? "true" : "false");
         ImGui::SameLine();
@@ -373,7 +389,7 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         if (ImGui::Checkbox("Lock AF", &lAF)) sendSet("lockFocus", lAF ? "true" : "false");
 
         float ev = js::Float(stJson, "ev", 0);
-        if (ImGui::SliderFloat("Exposure (EV)", &ev, -3, 3, "%+.1f")) sendSet("ev", std::to_string(ev));
+        if (CleanSliderFloat("Exposure (EV)", &ev, -3, 3, "%+.1f EV", uiScale)) sendSet("ev", std::to_string(ev));
         bool mExp = js::Bool(stJson, "manualExp");
         if (ImGui::Checkbox("Manual Exposure", &mExp)) sendSet("manualExp", mExp ? "true" : "false");
         if (mExp) {
@@ -534,11 +550,11 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         ImGui::BeginDisabled(!linked);
         float bri = js::Float(stJson, "bright", 0), con = js::Float(stJson, "contrast", 1);
         float sat = js::Float(stJson, "sat", 1), shp = js::Float(stJson, "sharp", 0), vig = js::Float(stJson, "vignette", 0);
-        if (ImGui::SliderFloat("Brightness", &bri, -0.5f, 0.5f)) sendSet("bright", std::to_string(bri));
-        if (ImGui::SliderFloat("Contrast", &con, 0.5f, 1.8f)) sendSet("contrast", std::to_string(con));
-        if (ImGui::SliderFloat("Saturation", &sat, 0.0f, 2.0f)) sendSet("sat", std::to_string(sat));
-        if (ImGui::SliderFloat("Sharpness", &shp, 0.0f, 2.0f)) sendSet("sharp", std::to_string(shp));
-        if (ImGui::SliderFloat("Vignette", &vig, 0.0f, 2.0f)) sendSet("vignette", std::to_string(vig));
+        if (CleanSliderFloat("Brightness", &bri, -0.5f, 0.5f, "%+.2f", uiScale)) sendSet("bright", std::to_string(bri));
+        if (CleanSliderFloat("Contrast", &con, 0.5f, 1.8f, "%.2f", uiScale)) sendSet("contrast", std::to_string(con));
+        if (CleanSliderFloat("Saturation", &sat, 0.0f, 2.0f, "%.2f", uiScale)) sendSet("sat", std::to_string(sat));
+        if (CleanSliderFloat("Sharpness", &shp, 0.0f, 2.0f, "%.2f", uiScale)) sendSet("sharp", std::to_string(shp));
+        if (CleanSliderFloat("Vignette", &vig, 0.0f, 2.0f, "%.2f", uiScale)) sendSet("vignette", std::to_string(vig));
 
         DrawSectionHeading("Pro Face Retouch", u.fonts);
         bool rt = js::Bool(stJson, "retouch");
@@ -875,6 +891,7 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         }
     }
 
+    ImGui::PopItemWidth();
     ImGui::EndChild();
 }
 
@@ -904,11 +921,13 @@ inline void RenderStudioUI(StudioUIContext& u) {
         ImGui::SetCursorPosX(12.0f * uiScale);
         ImVec2 icCenter(barMin.x + 25.0f * uiScale, cy);
         icons::Draw(dl, icons::Kind::Aperture, icCenter, 24.0f * uiScale, IM_COL32(72, 148, 255, 255));
-        ImGui::SetCursorPos(ImVec2(44.0f * uiScale, (topH - ImGui::GetTextLineHeight()) * 0.5f - 2.0f * uiScale));
+        float titleH = (u.fonts && u.fonts->title) ? u.fonts->title->FontSize : ImGui::GetTextLineHeight();
+        ImGui::SetCursorPos(ImVec2(44.0f * uiScale, (topH - titleH) * 0.5f));
         if (u.fonts && u.fonts->title) ImGui::PushFont(u.fonts->title);
         ImGui::TextColored(ImVec4(0.97f, 0.98f, 1.0f, 1.0f), "CloudeCam");
         if (u.fonts && u.fonts->title) ImGui::PopFont();
         ImGui::SameLine(0.0f, 6.0f * uiScale);
+        ImGui::SetCursorPosY((topH - ImGui::GetTextLineHeight()) * 0.5f + 1.0f * uiScale);
         ImGui::TextColored(ImVec4(0.55f, 0.65f, 0.85f, 1.0f), "Studio");
 
         // Connection / Pipeline State Pill
