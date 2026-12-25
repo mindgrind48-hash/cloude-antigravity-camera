@@ -217,7 +217,7 @@ inline bool IconButton(const char* id, Kind icon, const char* label, float uiSca
     ImVec2 rMin = ImGui::GetItemRectMin();
     ImVec2 rMax = ImGui::GetItemRectMax();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImU32 fg = ImGui::GetColorU32(active ? ImVec4(1, 1, 1, 1) : ImGuiCol_Text);
+    ImU32 fg = active ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_Text);
     float contentW = iconSz + gap + textSz.x;
     float startX = rMin.x + ((rMax.x - rMin.x) - contentW) * 0.5f;
     float cy = (rMin.y + rMax.y) * 0.5f;

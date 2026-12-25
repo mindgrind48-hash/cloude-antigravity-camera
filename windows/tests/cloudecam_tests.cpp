@@ -108,9 +108,9 @@ static void TestBridgeDecouplingAndPreviewPause() {
     CHECK(!b.HasPreview(), "BuildPreview skipped while preview paused");
 
     // Push composed 640x360 BGRA must NOT clobber latestRaw_ or decodedFrames_!
-    std::vector<uint32_t> small(640 * 360, 0xFF336699u);
+    std::vector<uint32_t> smallFrame(640 * 360, 0xFF336699u);
     b.SetComposeActive(true);
-    b.PushBGRA(small.data(), 640, 360, 200, false);
+    b.PushBGRA(smallFrame.data(), 640, 360, 200, false);
     CHECK(b.Frames() == 1, "PushBGRA does not corrupt decodedFrames_ counter");
     raw = b.LatestRaw(seq);
     CHECK(raw && raw->w == 1920 && raw->h == 1080, "LatestRaw still 1920x1080 after PushBGRA");
