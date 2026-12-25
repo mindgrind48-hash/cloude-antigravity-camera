@@ -1,12 +1,15 @@
 import Foundation
 import VideoToolbox
 import CoreMedia
+import CoreVideo
 
 /// Hardware H.264 / HEVC (Main & Main10) encoder producing Annex-B access units.
-/// Supports true 10-bit HDR (HLG BT.2020), Dolby Vision 8.4 base, Apple Log, and Apple Log 2.
+/// Capture/encoder 10-bit depth is decoupled from rawPassthrough.
+/// Propagates true buffer color attachments for Apple Log 2 (Apple Wide Gamut) instead of forcing BT.2020.
 final class VideoEncoder {
     var onFrame: ((Data, Bool, UInt64) -> Void)?
     var onError: ((String) -> Void)?
+    var onFormatMismatch: ((Int, Int, Bool) -> Void)?
 
     private var session: VTCompressionSession?
     private let lock = NSLock()
@@ -15,15 +18,20 @@ final class VideoEncoder {
     private var configuredW = 0
     private var configuredH = 0
     private var configured10Bit = false
+    private var configuredProfile: ColorProfile = .srgb
+    private var mismatchReported = false
 
     @discardableResult
     func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int,
-                   colorProfile: ColorProfile = .srgb, rawPassthrough: Bool = false,
+                   colorProfile: ColorProfile = .srgb, captureIs10Bit: Bool = false,
                    lowestLatency: Bool = false) -> Bool {
         invalidate()
         guard width >= 2, height >= 2, (width & 1) == 0, (height & 1) == 0 else { return false }
 
-        let use10Bit = (codec == .hevc) && rawPassthrough && colorProfile.is10Bit && !lowestLatency
+        let use10Bit = CaptureCapabilityRules.resolveEncoder10Bit(
+            codec: codec, colorProfile: colorProfile,
+            lowestLatency: lowestLatency, captureIs10Bit: captureIs10Bit
+        )
         var s: VTCompressionSession?
         let pixelRate = Double(width) * Double(height) * Double(fps)
         var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
@@ -65,18 +73,29 @@ final class VideoEncoder {
         set(kVTCompressionPropertyKey_DataRateLimits,
             [NSNumber(value: max(500_000, bitrate * 3 / 2 / 8)), NSNumber(value: 1)] as CFArray)
 
-        // Color metadata tags for HDR / Log streams
-        if use10Bit {
+        // Accurate color signaling per profile:
+        // - .srgb / .hdr: let sRGB/Rec.709 (or P3) tags match standard SDR/Video HDR.
+        // - .hlg: explicit ITU-R BT.2020 + BT.2100 HLG transfer.
+        // - .log: BT.2020 primaries/matrix; leave transfer function to buffer attachments (Apple Log).
+        // - .log2: do NOT override primaries/matrix with BT.2020 — Apple Log 2 uses Apple Wide Gamut,
+        //          so let VideoToolbox inherit the camera CVPixelBuffer's exact attachments!
+        switch colorProfile {
+        case .hlg:
             set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
             set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
-            if colorProfile == .hlg || colorProfile == .dv {
-                set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
-            }
-        } else {
+            set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+        case .log:
+            set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
+            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
+        case .log2:
+            // Intentionally inherit native Apple Log 2 / Apple Wide Gamut attachments from CVPixelBuffer
+            break
+        case .srgb, .hdr:
             set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
             set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
             set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         }
+
         VTCompressionSessionPrepareToEncodeFrames(s)
 
         lock.lock()
@@ -85,7 +104,9 @@ final class VideoEncoder {
         self.configuredW = width
         self.configuredH = height
         self.configured10Bit = use10Bit
+        self.configuredProfile = colorProfile
         self.wantKeyFrame = true
+        self.mismatchReported = false
         lock.unlock()
         return true
     }
@@ -99,6 +120,7 @@ final class VideoEncoder {
         configuredW = 0
         configuredH = 0
         configured10Bit = false
+        mismatchReported = false
         lock.unlock()
         if let s {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
@@ -110,17 +132,32 @@ final class VideoEncoder {
         lock.lock(); wantKeyFrame = true; lock.unlock()
     }
 
+    private static func is10BitBuffer(_ pb: CVPixelBuffer) -> Bool {
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        return fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+               fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+    }
+
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
         let pw = CVPixelBufferGetWidth(pixelBuffer)
         let ph = CVPixelBufferGetHeight(pixelBuffer)
+        let pb10 = Self.is10BitBuffer(pixelBuffer)
+
         lock.lock()
         let s = session
-        let match = (pw == configuredW && ph == configuredH)
+        let dimMatch = (pw == configuredW && ph == configuredH)
         let force = wantKeyFrame
         let isHEVC = (codec == .hevc)
-        if s != nil && match { wantKeyFrame = false }
+        let needNotifyMismatch = (s != nil && !dimMatch && !mismatchReported)
+        if needNotifyMismatch { mismatchReported = true }
+        if s != nil && dimMatch { wantKeyFrame = false }
         lock.unlock()
-        guard let s, match else { return }
+
+        if needNotifyMismatch {
+            onFormatMismatch?(pw, ph, pb10)
+            return
+        }
+        guard let s, dimMatch else { return }
 
         let props: CFDictionary? = force
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary

@@ -66,10 +66,15 @@ final class EffectsProcessor {
     private let settingsLock = NSLock()
 
     init() {
+        var opts: [CIContextOption: Any] = [.cacheIntermediates: false]
+        // Extended linear P3 working space avoids crushing HDR / Apple Log highlights during crop or grade.
+        if let extendedP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) {
+            opts[.workingColorSpace] = extendedP3
+        }
         if let dev = MTLCreateSystemDefaultDevice() {
-            context = CIContext(mtlDevice: dev, options: [.cacheIntermediates: false])
+            context = CIContext(mtlDevice: dev, options: opts)
         } else {
-            context = CIContext()
+            context = CIContext(options: opts)
         }
         segRequest = VNGeneratePersonSegmentationRequest()
         segRequest.qualityLevel = .fast
@@ -197,11 +202,17 @@ final class EffectsProcessor {
             outW = Int(cr.width); outH = Int(cr.height)
         }
 
-        let pixFmt: OSType = s.output10Bit
+        let inFmt = CVPixelBufferGetPixelFormatType(input)
+        let inIs10Bit = (inFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                         inFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        let want10Bit = s.output10Bit || inIs10Bit
+        let pixFmt: OSType = want10Bit
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         guard let dst = makeBuffer(width: outW, height: outH, format: pixFmt) else { return input }
         context.render(image, to: dst)
+        // Propagate true camera color attachments (Apple Log 2 / Wide Gamut / HLG BT.2020) to downstream encoder.
+        CVBufferPropagateAttachments(input, dst)
         return dst
     }
 
@@ -335,22 +346,10 @@ final class EffectsProcessor {
     }
 
     private static func computeCropRect(width: Int, height: Int, aspect: Double?) -> CGRect? {
-        guard let aspect, aspect > 0.1, width >= 4, height >= 4 else { return nil }
-        let cur = Double(width) / Double(height)
-        if abs(cur - aspect) < 0.02 { return nil }
-        var cw: Int, ch: Int
-        if cur > aspect {
-            ch = height & ~1
-            cw = Int((Double(ch) * aspect).rounded()) & ~1
-        } else {
-            cw = width & ~1
-            ch = Int((Double(cw) / aspect).rounded()) & ~1
+        guard let r = CaptureCapabilityRules.computeCropRect(width: width, height: height, aspect: aspect) else {
+            return nil
         }
-        cw = max(2, min(cw, width & ~1))
-        ch = max(2, min(ch, height & ~1))
-        let ox = ((width - cw) / 2) & ~1
-        let oy = ((height - ch) / 2) & ~1
-        return CGRect(x: ox, y: oy, width: cw, height: ch)
+        return CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
     }
 
     // MARK: segmentation & compositing

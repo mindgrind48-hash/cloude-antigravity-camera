@@ -22,7 +22,7 @@ final class StreamEngine: ObservableObject {
     }
     @Published var colorProfile: ColorProfile = .srgb {
         didSet {
-            guard colorProfile != oldValue else { return }
+            guard colorProfile != oldValue, !suppress else { return }
             if colorProfile.is10Bit && codec == .h264 {
                 suppress = true; codec = .hevc; suppress = false
             }
@@ -30,17 +30,23 @@ final class StreamEngine: ObservableObject {
             reconfigure()
         }
     }
-    /// True = send untouched 10-bit Log/HLG/DV for external grading; False = apply native grade/LUT/retouch on phone.
+    /// True = send untouched 10-bit Log/HLG for external grading; False = apply native grade/LUT/retouch on phone.
+    /// NOTE: Does NOT downgrade 10-bit capture or HEVC Main10 encoding!
     @Published var rawPassthrough = false {
         didSet {
-            guard rawPassthrough != oldValue else { return }
+            guard rawPassthrough != oldValue, !suppress else { return }
             updateEffectsColorFlags()
-            reconfigure()
+            reconfigureEncoder()
+            sendState()
         }
     }
     @Published var toneMapLog = true {
-        didSet { effects.update { $0.toneMapLog = self.toneMapLog && (self.colorProfile == .log || self.colorProfile == .log2) } }
+        didSet { effects.update { $0.toneMapLog = self.toneMapLog && self.colorProfile.isLog } }
     }
+    @Published var availableProfiles: [ColorProfile] = [.srgb]
+    @Published var colorProfileNotes: [String: String] = [:]
+    @Published var cinematicSupported = true
+    @Published var lastConfigError = ""
 
     // Capture format
     @Published var lens: Lens = .backWide { didSet { if lens != oldValue { lensOrCinematicChanged() } } }
@@ -171,13 +177,22 @@ final class StreamEngine: ObservableObject {
     private var droppedFps = 0, capFps = 0, encFps = 0
     private var encW = 0, encH = 0
     private var active10Bit = false
+    private var configInFlight = false
+    private var configDirty = false
+    private var confirmedColor: ColorProfile = .srgb
+    private var standardHDRActive = false
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
 
     init() {
         startAutoDim()
-        encoder.onError = { [weak self] msg in DispatchQueue.main.async { self?.status = msg } }
+        encoder.onError = { [weak self] msg in DispatchQueue.main.async { self?.status = msg; self?.lastConfigError = msg } }
+        encoder.onFormatMismatch = { [weak self] w, h, _ in
+            guard let self else { return }
+            self.countLock.lock(); self.encW = w; self.encH = h; self.countLock.unlock()
+            DispatchQueue.main.async { self.reconfigureEncoder() }
+        }
         encoder.onFrame = { [weak self] data, isKey, pts in
             guard let self else { return }
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
@@ -352,9 +367,20 @@ final class StreamEngine: ObservableObject {
         effects.update {
             $0.rawPassthrough = self.rawPassthrough
             $0.lowestLatency = self.lowestLatency
-            $0.output10Bit = (!self.lowestLatency && self.rawPassthrough && self.colorProfile.is10Bit)
-            $0.toneMapLog = self.toneMapLog && (self.colorProfile == .log || self.colorProfile == .log2)
+            // Capture/encoder 10-bit depth is independent of rawPassthrough!
+            $0.output10Bit = self.active10Bit || (!self.lowestLatency && self.confirmedColor.is10Bit)
+            $0.toneMapLog = self.toneMapLog && self.confirmedColor.isLog
         }
+    }
+
+    private func refreshColorCapabilities() {
+        let caps = camera.colorCapabilities(
+            lens: lens, mode: mode, fps: fps,
+            cinematic: cinematic, lowestLatency: lowestLatency
+        )
+        availableProfiles = caps.profiles
+        colorProfileNotes = caps.notes
+        cinematicSupported = camera.cinematicSupported(for: lens)
     }
 
     private func refreshOptions() {
@@ -368,6 +394,7 @@ final class StreamEngine: ObservableObject {
         }
         if !fpsOptions.contains(fps) { fps = fpsOptions.contains(30) ? 30 : (fpsOptions.first ?? 30) }
         suppress = false
+        refreshColorCapabilities()
     }
 
     private func lensOrCinematicChanged() {
@@ -383,41 +410,86 @@ final class StreamEngine: ObservableObject {
         if !fpsOptions.contains(fps) {
             suppress = true; fps = fpsOptions.contains(30) ? 30 : (fpsOptions.first ?? 30); suppress = false
         }
+        refreshColorCapabilities()
         reconfigure()
     }
 
+    /// Serialized, coalescing configuration transaction: prevents overlapping AVCaptureSession or encoder changes.
     private func reconfigure() {
         guard started, !suppress else { return }
+        if configInFlight {
+            configDirty = true
+            return
+        }
+        configInFlight = true
+        configDirty = false
+        refreshColorCapabilities()
+
+        let wantLens = lens
+        let wantCin = cinematic
+        let wantMode = mode
+        let wantFps = fps
+        let wantColor = colorProfile
+        let wantRaw = rawPassthrough
+        let wantLowLat = lowestLatency
+        let wantMirror = mirrored
+
         camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1)
         camera.setRotationMode(orientation)
         camera.prepareCrop(crop)
         camera.configure(
-            lens: lens, cinematic: cinematic, mode: mode, fps: fps,
-            colorProfile: colorProfile, rawPassthrough: rawPassthrough,
-            lowestLatency: lowestLatency, mirrored: mirrored
+            lens: wantLens, cinematic: wantCin, mode: wantMode, fps: wantFps,
+            colorProfile: wantColor, rawPassthrough: wantRaw,
+            lowestLatency: wantLowLat, mirrored: wantMirror
         ) { [weak self] r in
             guard let self else { return }
             self.cinematicActive = r.cinematicActive
             self.active10Bit = r.output10Bit
-            self.effects.update { $0.output10Bit = r.output10Bit }
+            self.confirmedColor = r.activeColor
+            self.standardHDRActive = r.standardHDRActive
+
+            // Sync UI state to the ACTUAL confirmed profile (never silently lie!)
+            if self.colorProfile != r.activeColor && !self.lowestLatency {
+                self.suppress = true
+                self.colorProfile = r.activeColor
+                self.suppress = false
+            }
+            self.updateEffectsColorFlags()
+            self.refreshColorCapabilities()
+
             if let range = r.apertureRange {
                 self.apertureRange = Double(range.lowerBound)...Double(range.upperBound)
-                self.aperture = Double(r.apertureDefault ?? min(max(2.0, range.lowerBound), range.upperBound))
-            }
-            if self.cinematic && !r.cinematicActive && r.ok {
-                self.status = "Cinematic OFF: \(self.lens.rawValue) \(self.mode.label)@\(self.fps) [\(r.diag)]"
-            } else if r.cinematicActive {
-                self.status = "Cinematic f/\(String(format: "%.1f", self.aperture))"
+                self.aperture = Double(r.apertureDefault ?? CaptureCapabilityRules.clampedAperture(
+                    requested: 2.0, min: range.lowerBound, max: range.upperBound
+                ))
             }
             if !r.ok {
-                self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"
-                return
+                self.lastConfigError = r.diag.isEmpty ? "\(wantLens.rawValue) can't do \(wantMode.label)@\(wantFps)" : r.diag
+                self.status = self.lastConfigError
+            } else {
+                self.lastConfigError = r.colorFallbackNote
+                if wantCin && !r.cinematicActive {
+                    self.status = "Cinematic OFF: \(wantLens.rawValue) \(wantMode.label)@\(wantFps) [\(r.diag)]"
+                } else if r.cinematicActive {
+                    self.status = "Cinematic f/\(String(format: "%.1f", self.aperture)) • \(r.activeColor.label)"
+                } else if !r.colorFallbackNote.isEmpty {
+                    self.status = r.colorFallbackNote
+                } else {
+                    self.status = "\(r.activeColor.label) • \(r.output10Bit ? "10-bit" : "8-bit")"
+                }
+                self.reconfigureEncoder()
+                self.camera.setZoom(CGFloat(self.zoom))
+                self.camera.setExposureBias(Float(self.exposureBias))
+                self.applyExposure(); self.applyFocus(); self.applyWB()
+                self.zoomRange = self.camera.zoomRange
             }
-            self.reconfigureEncoder()
-            self.camera.setZoom(CGFloat(self.zoom))
-            self.camera.setExposureBias(Float(self.exposureBias))
-            self.applyExposure(); self.applyFocus(); self.applyWB()
-            self.zoomRange = self.camera.zoomRange
+            self.sendState()
+
+            self.configInFlight = false
+            if self.configDirty {
+                self.configDirty = false
+                self.reconfigure()
+            }
         }
     }
 
@@ -427,18 +499,22 @@ final class StreamEngine: ObservableObject {
         let sw = encW > 0 ? encW : mode.width
         let sh = encH > 0 ? encH : mode.height
         countLock.unlock()
-        if codec == .h264 && (sw > 4096 || sh > 4096 || (rawPassthrough && colorProfile.is10Bit)) {
+        if codec == .h264 && (sw > 4096 || sh > 4096 || (!lowestLatency && confirmedColor.is10Bit)) {
             suppress = true; codec = .hevc; suppress = false
-            status = "Switched to HEVC (required for >4096px or 10-bit Log/HDR)"
+            status = "Switched to HEVC (required for >4096px or 10-bit Log/HLG)"
         }
+        let use10 = CaptureCapabilityRules.resolveEncoder10Bit(
+            codec: codec, colorProfile: confirmedColor,
+            lowestLatency: lowestLatency, captureIs10Bit: active10Bit
+        )
         let pixels = Double(sw * sh)
-        let bpp = codec == .hevc ? (active10Bit ? 0.07 : 0.05) : 0.09
+        let bpp = codec == .hevc ? (use10 ? 0.07 : 0.05) : 0.09
         let auto = min(140, max(6, pixels * Double(fps) * bpp / 1_000_000))
         effectiveBitrateMbps = autoBitrate ? auto : bitrateMbps
         encoder.configure(
             codec: codec, width: sw, height: sh, fps: fps,
             bitrate: Int(effectiveBitrateMbps * 1_000_000),
-            colorProfile: colorProfile, rawPassthrough: rawPassthrough,
+            colorProfile: confirmedColor, captureIs10Bit: active10Bit,
             lowestLatency: lowestLatency
         )
         server.sendBudgetBytes = lowestLatency
@@ -459,7 +535,10 @@ final class StreamEngine: ObservableObject {
             "fps": fps,
             "codec": codec.wire,
             "bitDepth": encoder.is10Bit ? 10 : 8,
-            "colorProfile": colorProfile.rawValue,
+            "colorProfile": confirmedColor.rawValue,
+            "colorActive": camera.activeColorName,
+            "standardHDR": standardHDRActive,
+            "cinematic": cinematicActive,
             "rawPass": rawPassthrough,
             "audioRate": Int(audio.activeRate),
             "audioCh": Int(audio.activeChannels)
@@ -549,7 +628,12 @@ final class StreamEngine: ObservableObject {
         let b = (n ?? 0) != 0
         switch key {
         case "lowestLatency": lowestLatency = b
-        case "colorProfile": if let s = v as? String, let cp = ColorProfile(rawValue: s) { colorProfile = cp }
+        case "colorProfile":
+            if let s = v as? String {
+                let parsed = ColorProfile.fromWire(s)
+                if let note = parsed.note { lastConfigError = note; status = note }
+                colorProfile = parsed.profile
+            }
         case "rawPass": rawPassthrough = b
         case "toneMapLog": toneMapLog = b
         case "lens": if let s = v as? String, let l = Lens(rawValue: s) { lens = l }
@@ -616,14 +700,19 @@ final class StreamEngine: ObservableObject {
         let availLenses = Lens.allCases.filter { $0.device(cinematic: cinematic) != nil }.map(\.rawValue)
         let d: [String: Any] = [
             "lowestLatency": lowestLatency,
-            "colorProfile": colorProfile.rawValue,
-            "colorProfiles": camera.availableColorProfiles,
+            "colorProfile": confirmedColor.rawValue,
+            "colorProfiles": availableProfiles.map(\.rawValue),
+            "colorProfileNotes": colorProfileNotes,
             "colorActive": camera.activeColorName,
+            "standardHDR": standardHDRActive,
+            "standardHDRSupported": availableProfiles.contains(.hdr),
             "rawPass": rawPassthrough,
             "toneMapLog": toneMapLog,
             "bitDepth": encoder.is10Bit ? 10 : 8,
             "lens": lens.rawValue, "lenses": availLenses,
             "cinematic": cinematic, "cinematicActive": cinematicActive,
+            "cinematicSupported": cinematicSupported,
+            "lastConfigError": lastConfigError,
             "mode": mode.id, "modes": options.map { $0.mode.id }, "modeLabels": options.map { $0.mode.label },
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,

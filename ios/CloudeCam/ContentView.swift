@@ -255,6 +255,7 @@ struct ContentView: View {
             infoToggle("Cinematic Video (default f/2.0)", $e.cinematic,
                        "Natural hardware-accelerated bokeh and rack focus tracking.",
                        "Slightly more latency; Apple restricts dynamic sensor crop (center-crop used instead).")
+                .disabled(!e.cinematicSupported && !e.cinematic)
             if e.cinematicActive {
                 slider("Aperture f/\(String(format: "%.1f", e.aperture))", $e.aperture, e.apertureRange)
             }
@@ -298,17 +299,20 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Picker("Color Profile", selection: $e.colorProfile) {
-                    ForEach(ColorProfile.allCases) { Text($0.label).tag($0) }
+                    ForEach(e.availableProfiles) { Text($0.label).tag($0) }
                 }.pickerStyle(.menu)
-                infoBtn("Color Profiles",
-                        "HLG BT.2020 & Dolby Vision 8.4 preserve wide HDR highlights. Apple Log / Log 2 capture maximum dynamic range for grading in DaVinci Resolve / Premiere.",
-                        "10-bit Log/HDR uses HEVC Main10 and higher bitrate. Un-graded Log looks flat in Zoom/Meet unless toned/LUT'd.")
+                infoBtn("Color Profiles & Bit Depth",
+                        "Standard HDR enables non-Log Video HDR (EDR) where supported. HLG BT.2020 & Apple Log / Log 2 stream genuine 10-bit HEVC Main10 for HDR playback or Resolve/Premiere grading.",
+                        "Plain HLG live streams are NOT labeled Dolby Vision 8.4 (VideoToolbox lacks live DV RPU metadata). Un-graded Log looks flat until tone-mapped or LUT'd. Windows virtual camera outputs 8-bit NV12.")
             }
             infoToggle("Raw Passthrough (grade elsewhere)", $e.rawPassthrough,
-                       "Untouched 10-bit HEVC Main10 stream with zero GPU grading/effects loss.",
-                       "Bypasses LUTs, retouch, and background blur on phone; looks flat until graded on PC/editor.")
-            if e.colorProfile == .log || e.colorProfile == .log2 {
+                       "Untouched 10-bit stream with zero phone-side grading/effects loss.",
+                       "Bypasses LUTs, retouch, and background blur. Note: 10-bit HEVC Main10 stays active for Log/HLG even with Raw Passthrough OFF.")
+            if e.colorProfile.isLog {
                 Toggle("Native Log -> Rec.709 preview curve", isOn: $e.toneMapLog).font(.caption)
+            }
+            if !e.lastConfigError.isEmpty {
+                Text(e.lastConfigError).font(.caption2).foregroundStyle(.orange).lineLimit(3)
             }
             HStack {
                 Button(e.lutName.map { "LUT: \($0)" } ?? "Import .cube LUT") { showLUTPicker = true }

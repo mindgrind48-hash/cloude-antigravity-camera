@@ -16,24 +16,145 @@ enum VideoCodec: String, CaseIterable, Identifiable {
     var wire: String { self == .hevc ? "hevc" : "h264" }
 }
 
+/// Honest live-stream color profiles.
+/// Note: VideoToolbox live HEVC streams do NOT emit Dolby Vision Profile 8.4 RPU dynamic metadata,
+/// so plain HLG is never advertised as Dolby Vision 8.4. Legacy "dv" wire commands map cleanly to .hlg.
 enum ColorProfile: String, CaseIterable, Identifiable {
     case srgb = "srgb"
-    case hlg = "hlg"
-    case dv = "dv"
-    case log = "log"
-    case log2 = "log2"
+    case hdr  = "hdr"   // Genuine non-Log Standard Video HDR (AVCaptureDevice.isVideoHDREnabled)
+    case hlg  = "hlg"   // Genuine 10-bit HLG BT.2020 (ITU-R BT.2100 HLG)
+    case log  = "log"   // Genuine 10-bit Apple Log
+    case log2 = "log2"  // Genuine 10-bit Apple Log 2 (Apple Wide Gamut)
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .srgb: return "Standard (sRGB)"
-        case .hlg: return "HDR (HLG BT.2020)"
-        case .dv: return "Dolby Vision 8.4"
-        case .log: return "Apple Log"
+        case .srgb: return "Standard SDR (sRGB)"
+        case .hdr:  return "Standard HDR (Video HDR)"
+        case .hlg:  return "HDR (HLG BT.2020)"
+        case .log:  return "Apple Log"
         case .log2: return "Apple Log 2"
         }
     }
-    var is10Bit: Bool { self != .srgb }
+
+    /// True for profiles that require 10-bit capture + HEVC Main10 live encoding (independent of rawPassthrough!).
+    var is10Bit: Bool {
+        self == .hlg || self == .log || self == .log2
+    }
+
+    var isLog: Bool {
+        self == .log || self == .log2
+    }
+
+    var isStandardNonLogHDR: Bool {
+        self == .hdr
+    }
+
+    /// Backward-compatible wire parser for presets/remotes.
+    static func fromWire(_ raw: String) -> (profile: ColorProfile, note: String?) {
+        if raw == "dv" {
+            return (.hlg, "Dolby Vision 8.4 RPU metadata isn't emitted by live VideoToolbox streams; using HLG BT.2020 10-bit.")
+        }
+        if let cp = ColorProfile(rawValue: raw) {
+            return (cp, nil)
+        }
+        return (.srgb, "Unknown color profile '\(raw)'; using Standard SDR (sRGB).")
+    }
+}
+
+/// Pure, hardware-independent capability and geometry rules shared by app & CI unit tests.
+enum CaptureCapabilityRules {
+    struct CropRect: Equatable {
+        let x: Int
+        let y: Int
+        let width: Int
+        let height: Int
+    }
+
+    static func computeCropRect(width: Int, height: Int, aspect: Double?) -> CropRect? {
+        guard let aspect, aspect > 0.1, width >= 4, height >= 4 else { return nil }
+        let cur = Double(width) / Double(height)
+        if abs(cur - aspect) < 0.02 { return nil }
+        var cw: Int, ch: Int
+        if cur > aspect {
+            ch = height & ~1
+            cw = Int((Double(ch) * aspect).rounded()) & ~1
+        } else {
+            cw = width & ~1
+            ch = Int((Double(cw) / aspect).rounded()) & ~1
+        }
+        cw = max(2, min(cw, width & ~1))
+        ch = max(2, min(ch, height & ~1))
+        let ox = ((width - cw) / 2) & ~1
+        let oy = ((height - ch) / 2) & ~1
+        return CropRect(x: ox, y: oy, width: cw, height: ch)
+    }
+
+    /// Capture / encoder 10-bit decision — intentionally NOT gated on rawPassthrough!
+    static func resolveEncoder10Bit(codec: VideoCodec, colorProfile: ColorProfile,
+                                    lowestLatency: Bool, captureIs10Bit: Bool) -> Bool {
+        if lowestLatency || codec != .hevc { return false }
+        return colorProfile.is10Bit || (colorProfile == .hdr && captureIs10Bit)
+    }
+
+    static func clampedAperture(requested: Float, min minAp: Float, max maxAp: Float) -> Float {
+        guard maxAp > 0, maxAp >= minAp else { return requested }
+        return Swift.max(minAp, Swift.min(requested, maxAp))
+    }
+
+    /// Computes accurate available profiles & per-profile incompatibility reasons for the active format set.
+    static func compatibleProfiles(hasSRGB: Bool, hasVideoHDR: Bool, hasHLG: Bool,
+                                   hasAppleLog: Bool, hasAppleLog2: Bool,
+                                   lowestLatency: Bool, contextLabel: String) -> (profiles: [ColorProfile], notes: [String: String]) {
+        var list: [ColorProfile] = []
+        var notes: [String: String] = [:]
+
+        if hasSRGB || lowestLatency {
+            list.append(.srgb)
+        }
+        if lowestLatency {
+            notes[ColorProfile.hdr.rawValue]  = "Disabled in Lowest Latency Mode."
+            notes[ColorProfile.hlg.rawValue]  = "Disabled in Lowest Latency Mode."
+            notes[ColorProfile.log.rawValue]  = "Disabled in Lowest Latency Mode."
+            notes[ColorProfile.log2.rawValue] = "Disabled in Lowest Latency Mode."
+            return (list.isEmpty ? [.srgb] : list, notes)
+        }
+
+        if hasVideoHDR {
+            list.append(.hdr)
+        } else {
+            notes[ColorProfile.hdr.rawValue] = "Standard HDR (isVideoHDRSupported) isn't available on \(contextLabel)."
+        }
+
+        if hasHLG {
+            list.append(.hlg)
+        } else {
+            notes[ColorProfile.hlg.rawValue] = "HLG BT.2020 isn't supported on \(contextLabel)."
+        }
+
+        if hasAppleLog {
+            list.append(.log)
+        } else {
+            notes[ColorProfile.log.rawValue] = "Apple Log isn't supported on \(contextLabel)."
+        }
+
+        if hasAppleLog2 {
+            list.append(.log2)
+        } else {
+            notes[ColorProfile.log2.rawValue] = "Apple Log 2 isn't supported on \(contextLabel)."
+        }
+
+        if list.isEmpty { list.append(.srgb) }
+        return (list, notes)
+    }
+
+    /// Fallback rule: never silently stay on a profile the format cannot run.
+    static func selectEffectiveProfile(wanted: ColorProfile, available: [ColorProfile]) -> (effective: ColorProfile, didFallback: Bool) {
+        if available.contains(wanted) { return (wanted, false) }
+        if wanted == .log2, available.contains(.log) { return (.log, true) }
+        if wanted == .hdr, available.contains(.hlg) { return (.hlg, true) }
+        return (.srgb, true)
+    }
 }
 
 func makePacket(type: PacketType, flags: UInt8 = 0, payload: Data) -> Data {
