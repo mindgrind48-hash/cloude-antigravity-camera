@@ -116,85 +116,89 @@ inline void ApplyPreviewAssist(const uint32_t* src, uint32_t* dst, int w, int h,
     }
 }
 
-inline void DrawScopesPanels(const ScopeData& sd, const ScopeSettings& sc) {
+inline void DrawScopesPanels(const ScopeData& sd, const ScopeSettings& sc, float uiScale = 1.0f) {
     if (!sd.valid) return;
     if (sc.showHistogram) {
-        ImVec2 sz(ImGui::GetContentRegionAvail().x, 90.0f);
+        ImVec2 sz(ImGui::GetContentRegionAvail().x, 108.0f * uiScale);
         ImVec2 p0 = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(14, 14, 18, 235), 6.0f);
-        dl->AddRect(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(60, 60, 74, 255), 6.0f);
+        dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(14, 16, 22, 240), 7.0f * uiScale);
+        dl->AddRect(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(55, 62, 82, 255), 7.0f * uiScale);
         auto plot = [&](const float* bins, ImU32 col) {
             for (int i = 0; i < 255; ++i) {
                 float x0 = p0.x + (i / 255.0f) * sz.x;
                 float x1 = p0.x + ((i + 1) / 255.0f) * sz.x;
-                float y0 = p0.y + sz.y - 4 - bins[i] * (sz.y - 10);
-                float y1 = p0.y + sz.y - 4 - bins[i + 1] * (sz.y - 10);
-                dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), col, 1.5f);
+                float y0 = p0.y + sz.y - 6.0f * uiScale - bins[i] * (sz.y - 24.0f * uiScale);
+                float y1 = p0.y + sz.y - 6.0f * uiScale - bins[i + 1] * (sz.y - 24.0f * uiScale);
+                dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), col, 1.5f * uiScale);
             }
         };
-        plot(sd.histR, IM_COL32(255, 80, 80, 180));
-        plot(sd.histG, IM_COL32(80, 230, 110, 180));
-        plot(sd.histB, IM_COL32(90, 155, 255, 180));
-        plot(sd.histY, IM_COL32(240, 240, 245, 210));
-        dl->AddText(ImVec2(p0.x + 6, p0.y + 3), IM_COL32(180, 180, 195, 220), "Histogram (RGB + Luma)");
+        plot(sd.histR, IM_COL32(255, 86, 86, 195));
+        plot(sd.histG, IM_COL32(82, 230, 118, 195));
+        plot(sd.histB, IM_COL32(96, 162, 255, 195));
+        plot(sd.histY, IM_COL32(242, 244, 250, 220));
+        dl->AddText(ImVec2(p0.x + 8.0f * uiScale, p0.y + 5.0f * uiScale), IM_COL32(190, 196, 212, 230), "Histogram (RGB + Luma)");
         ImGui::Dummy(sz);
     }
     if (sc.showWaveform) {
-        ImVec2 sz(ImGui::GetContentRegionAvail().x, 96.0f);
+        ImVec2 sz(ImGui::GetContentRegionAvail().x, 112.0f * uiScale);
         ImVec2 p0 = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(14, 14, 18, 235), 6.0f);
-        dl->AddRect(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(60, 60, 74, 255), 6.0f);
-        float cw = sz.x / 128.0f, ch = sz.y / 64.0f;
+        dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(14, 16, 22, 240), 7.0f * uiScale);
+        dl->AddRect(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(55, 62, 82, 255), 7.0f * uiScale);
+        float cw = sz.x / 128.0f, ch = (sz.y - 18.0f * uiScale) / 64.0f;
+        float topY = p0.y + 18.0f * uiScale;
         for (int y = 0; y < 64; ++y) {
             for (int x = 0; x < 128; ++x) {
                 uint8_t v = sd.wave[y][x];
                 if (v < 3) continue;
                 dl->AddRectFilled(
-                    ImVec2(p0.x + x * cw, p0.y + y * ch),
-                    ImVec2(p0.x + (x + 1) * cw, p0.y + (y + 1) * ch),
-                    IM_COL32(120, 245, 165, std::min(255, (int)v * 3))
+                    ImVec2(p0.x + x * cw, topY + y * ch),
+                    ImVec2(p0.x + (x + 1) * cw, topY + (y + 1) * ch),
+                    IM_COL32(118, 245, 168, std::min(255, (int)v * 3))
                 );
             }
         }
-        dl->AddText(ImVec2(p0.x + 6, p0.y + 3), IM_COL32(180, 180, 195, 220), "Waveform (IRE)");
+        dl->AddText(ImVec2(p0.x + 8.0f * uiScale, p0.y + 4.0f * uiScale), IM_COL32(190, 196, 212, 230), "Waveform (IRE)");
         ImGui::Dummy(sz);
     }
 }
 
-inline void DrawGuidesOverPreview(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const ScopeSettings& sc, double elapsedSec) {
+inline void DrawGuidesOverPreview(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const ScopeSettings& sc, double elapsedSec, float uiScale = 1.0f) {
     float w = p1.x - p0.x, h = p1.y - p0.y;
     if (w < 10 || h < 10) return;
     if (sc.showGrid) {
         for (int i = 1; i <= 2; ++i) {
             float x = p0.x + w * i / 3.0f, y = p0.y + h * i / 3.0f;
-            dl->AddLine(ImVec2(x, p0.y), ImVec2(x, p1.y), IM_COL32(255, 255, 255, 110), 1.0f);
-            dl->AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y), IM_COL32(255, 255, 255, 110), 1.0f);
+            dl->AddLine(ImVec2(x, p0.y), ImVec2(x, p1.y), IM_COL32(255, 255, 255, 115), 1.0f * uiScale);
+            dl->AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y), IM_COL32(255, 255, 255, 115), 1.0f * uiScale);
         }
     }
     if (sc.showSafeArea) {
-        dl->AddRect(ImVec2(p0.x + w * 0.05f, p0.y + h * 0.05f), ImVec2(p1.x - w * 0.05f, p1.y - h * 0.05f), IM_COL32(255, 255, 255, 90), 0, 0, 1.0f);
-        dl->AddRect(ImVec2(p0.x + w * 0.10f, p0.y + h * 0.10f), ImVec2(p1.x - w * 0.10f, p1.y - h * 0.10f), IM_COL32(255, 255, 255, 65), 0, 0, 1.0f);
+        dl->AddRect(ImVec2(p0.x + w * 0.05f, p0.y + h * 0.05f), ImVec2(p1.x - w * 0.05f, p1.y - h * 0.05f), IM_COL32(255, 255, 255, 95), 0, 0, 1.0f * uiScale);
+        dl->AddRect(ImVec2(p0.x + w * 0.10f, p0.y + h * 0.10f), ImVec2(p1.x - w * 0.10f, p1.y - h * 0.10f), IM_COL32(255, 255, 255, 65), 0, 0, 1.0f * uiScale);
     }
     if (sc.showCrosshair) {
         float cx = (p0.x + p1.x) * 0.5f, cy = (p0.y + p1.y) * 0.5f;
-        dl->AddLine(ImVec2(cx - 12, cy), ImVec2(cx + 12, cy), IM_COL32(255, 255, 255, 175), 1.5f);
-        dl->AddLine(ImVec2(cx, cy - 12), ImVec2(cx, cy + 12), IM_COL32(255, 255, 255, 175), 1.5f);
+        float arm = 14.0f * uiScale;
+        dl->AddLine(ImVec2(cx - arm, cy), ImVec2(cx + arm, cy), IM_COL32(255, 255, 255, 185), 1.6f * uiScale);
+        dl->AddLine(ImVec2(cx, cy - arm), ImVec2(cx, cy + arm), IM_COL32(255, 255, 255, 185), 1.6f * uiScale);
     }
     if (sc.guideAspect > 0) {
         static const float kRatios[] = {0, 16.0f / 9.0f, 9.0f / 16.0f, 2.39f, 4.0f / 3.0f, 1.0f};
         float r = kRatios[std::min(sc.guideAspect, 5)];
         float gw = std::min(w, h * r), gh = gw / r;
         float gx = p0.x + (w - gw) * 0.5f, gy = p0.y + (h - gh) * 0.5f;
-        dl->AddRect(ImVec2(gx, gy), ImVec2(gx + gw, gy + gh), IM_COL32(255, 215, 70, 200), 0, 0, 1.5f);
+        dl->AddRect(ImVec2(gx, gy), ImVec2(gx + gw, gy + gh), IM_COL32(255, 215, 70, 210), 0, 0, 1.8f * uiScale);
     }
     if (sc.showTimecode) {
         int tot = (int)elapsedSec;
         int hh = tot / 3600, mm = (tot / 60) % 60, ss = tot % 60, ff = (int)((elapsedSec - tot) * 30) % 30;
         char tc[32]; snprintf(tc, sizeof(tc), "%02d:%02d:%02d:%02d", hh, mm, ss, ff);
-        ImVec2 tp(p0.x + 12, p1.y - 26);
-        dl->AddRectFilled(ImVec2(tp.x - 5, tp.y - 2), ImVec2(tp.x + 92, tp.y + 18), IM_COL32(0, 0, 0, 165), 4.0f);
-        dl->AddText(tp, IM_COL32(245, 245, 250, 235), tc);
+        ImVec2 ts = ImGui::CalcTextSize(tc);
+        float px = 8.0f * uiScale, py = 4.0f * uiScale;
+        ImVec2 tp(p0.x + 14.0f * uiScale, p1.y - ts.y - 14.0f * uiScale - py);
+        dl->AddRectFilled(ImVec2(tp.x - px, tp.y - py), ImVec2(tp.x + ts.x + px, tp.y + ts.y + py), IM_COL32(0, 0, 0, 175), 5.0f * uiScale);
+        dl->AddText(tp, IM_COL32(245, 245, 250, 240), tc);
     }
 }
