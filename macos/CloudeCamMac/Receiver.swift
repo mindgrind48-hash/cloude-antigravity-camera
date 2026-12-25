@@ -11,8 +11,10 @@ final class Receiver: ObservableObject {
 
     let pipeline = VideoPipeline()
     private var thread: Thread?
+    private let stateLock = NSLock()
     private var running = true
     private var wifiRequested = false
+    private var wifiHostCopy = ""
     private let phonePort: UInt16 = 5586
 
     init() {
@@ -21,18 +23,31 @@ final class Receiver: ObservableObject {
         thread?.start()
     }
 
-    func connectWifi() { wifiRequested = !wifiHost.trimmingCharacters(in: .whitespaces).isEmpty }
+    func connectWifi() {
+        let host = wifiHost.trimmingCharacters(in: .whitespaces)
+        stateLock.lock()
+        wifiHostCopy = host
+        wifiRequested = !host.isEmpty
+        stateLock.unlock()
+    }
 
     private func setStatus(_ s: String) { DispatchQueue.main.async { self.status = s } }
 
     // MARK: connection loop
 
     private func loop() {
-        while running {
+        while true {
+            stateLock.lock()
+            let keepGoing = running
+            let wantWifi = wifiRequested
+            let host = wifiHostCopy
+            stateLock.unlock()
+            if !keepGoing { break }
+
             var fd: Int32 = -1
             var via = ""
-            if wifiRequested {
-                fd = tcpConnect(host: wifiHost.trimmingCharacters(in: .whitespaces), port: phonePort)
+            if wantWifi && !host.isEmpty {
+                fd = tcpConnect(host: host, port: phonePort)
                 via = "Wi-Fi"
             }
             if fd < 0, let id = Usbmux.firstDeviceID() {
@@ -44,6 +59,8 @@ final class Receiver: ObservableObject {
                 Thread.sleep(forTimeInterval: 1.5)
                 continue
             }
+            var tv = timeval(tv_sec: 8, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setStatus("Connected via \(via)")
             run(fd: fd, via: via)
             close(fd)

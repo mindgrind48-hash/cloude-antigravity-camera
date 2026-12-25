@@ -32,7 +32,7 @@ final class VideoPipeline {
             if isParam { newParams.append(nal) }
             else if (hevc && type < 32) || (!hevc && (type == 1 || type == 5)) { slices.append(nal) }
         }
-        if !newParams.isEmpty && newParams != params {
+        if !newParams.isEmpty && (format == nil || newParams != params) {
             params = newParams
             format = makeFormat(newParams)
         }
@@ -106,7 +106,7 @@ final class VideoPipeline {
         var out: [Data] = []
         for (k, s) in starts.enumerated() {
             var e = k + 1 < starts.count ? starts[k + 1] - 3 : b.count
-            while e > s && b[e - 1] == 0 && k + 1 < starts.count { e -= 1 }   // 4-byte start code's leading zero
+            if k + 1 < starts.count && e > s && b[e - 1] == 0 { e -= 1 }   // strip at most one 4-byte start code leading zero
             if e > s { out.append(Data(b[s..<e])) }
         }
         return out

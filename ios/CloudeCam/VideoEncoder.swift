@@ -5,21 +5,27 @@ import CoreMedia
 /// Hardware H.264 / HEVC encoder producing Annex-B access units (parameter sets prepended on key frames).
 final class VideoEncoder {
     var onFrame: ((Data, Bool, UInt64) -> Void)?
+    var onError: ((String) -> Void)?
 
     private var session: VTCompressionSession?
     private let lock = NSLock()
     private var wantKeyFrame = true
     private var codec: VideoCodec = .hevc
+    private var configuredW = 0
+    private var configuredH = 0
 
-    func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int) {
+    @discardableResult
+    func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int) -> Bool {
         invalidate()
-        self.codec = codec
+        guard width >= 2, height >= 2, (width & 1) == 0, (height & 1) == 0 else { return false }
         var s: VTCompressionSession?
-        // Apple's low-latency rate control is capped at roughly 50 fps for 4K HEVC (that was the "4K60 gives 48 fps" bug).
-        // Keep it up to 1080p120 / 4K30 pixel rates; above that use the normal real-time encoder (still no frame delay).
+        // Apple's low-latency rate control is capped at roughly 50 fps for 4K HEVC.
+        // Keep it up to 1080p120 / 4K30 pixel rates; above that use normal real-time encoding.
         let pixelRate = Double(width) * Double(height) * Double(fps)
         var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
-        if pixelRate <= 1920.0 * 1080.0 * 120.0 * 1.01 { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true }
+        if pixelRate <= 1920.0 * 1080.0 * 120.0 * 1.01 {
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true
+        }
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width), height: Int32(height),
@@ -29,7 +35,10 @@ final class VideoEncoder {
             compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil,
             compressionSessionOut: &s)
-        guard status == noErr, let s else { return }
+        guard status == noErr, let s else {
+            onError?("Encoder init failed (\(codec.rawValue) \(width)x\(height), code \(status))")
+            return false
+        }
 
         func set(_ key: CFString, _ value: CFTypeRef) {
             VTSessionSetProperty(s, key: key, value: value)
@@ -39,22 +48,30 @@ final class VideoEncoder {
         set(kVTCompressionPropertyKey_ProfileLevel,
             codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        // A delay of 0 serialises the hardware encoder: fine up to 4K60, but it caps 4K120 at ~80 fps. Allow a few frames in flight above that.
         set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: pixelRate > 3840.0 * 2160.0 * 60.0 * 1.01 ? 4 : 0))
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2))
         set(kVTCompressionPropertyKey_DataRateLimits,
-            [NSNumber(value: bitrate * 3 / 2 / 8), NSNumber(value: 1)] as CFArray)
+            [NSNumber(value: max(500_000, bitrate * 3 / 2 / 8)), NSNumber(value: 1)] as CFArray)
         VTCompressionSessionPrepareToEncodeFrames(s)
 
-        lock.lock(); session = s; wantKeyFrame = true; lock.unlock()
+        lock.lock()
+        self.codec = codec
+        self.session = s
+        self.configuredW = width
+        self.configuredH = height
+        self.wantKeyFrame = true
+        lock.unlock()
+        return true
     }
 
     func invalidate() {
         lock.lock()
         let s = session
         session = nil
+        configuredW = 0
+        configuredH = 0
         lock.unlock()
         if let s {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
@@ -67,36 +84,41 @@ final class VideoEncoder {
     }
 
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        let pw = CVPixelBufferGetWidth(pixelBuffer)
+        let ph = CVPixelBufferGetHeight(pixelBuffer)
         lock.lock()
         let s = session
+        let match = (pw == configuredW && ph == configuredH)
         let force = wantKeyFrame
-        wantKeyFrame = false
+        let isHEVC = (codec == .hevc)
+        if s != nil && match { wantKeyFrame = false }
         lock.unlock()
-        guard let s else { return }
+        // Drop transitional frames whose size doesn't match the active encoder session yet.
+        guard let s, match else { return }
 
         let props: CFDictionary? = force
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
             : nil
-        VTCompressionSessionEncodeFrame(
+        let st = VTCompressionSessionEncodeFrame(
             s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
             duration: .invalid, frameProperties: props, infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
             guard status == noErr, let sampleBuffer else { return }
-            self?.handle(sampleBuffer)
+            self?.handle(sampleBuffer, isHEVC: isHEVC)
         }
+        if st != noErr { requestKeyFrame() }
     }
 
-    private func parameterSets(_ fmt: CMFormatDescription) -> [Data] {
+    private func parameterSets(_ fmt: CMFormatDescription, isHEVC: Bool) -> [Data] {
         var sets: [Data] = []
         var count = 0
-        let isHEVC = codec == .hevc
         func get(_ i: Int, _ p: inout UnsafePointer<UInt8>?, _ size: inout Int, _ cnt: UnsafeMutablePointer<Int>?) -> OSStatus {
             isHEVC
                 ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &p, parameterSetSizeOut: &size, parameterSetCountOut: cnt, nalUnitHeaderLengthOut: nil)
                 : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &p, parameterSetSizeOut: &size, parameterSetCountOut: cnt, nalUnitHeaderLengthOut: nil)
         }
         var p0: UnsafePointer<UInt8>?; var s0 = 0
-        _ = get(0, &p0, &s0, &count)
+        guard get(0, &p0, &s0, &count) == noErr, count > 0 else { return [] }
         for i in 0..<count {
             var p: UnsafePointer<UInt8>?; var size = 0
             if get(i, &p, &size, nil) == noErr, let p { sets.append(Data(bytes: p, count: size)) }
@@ -104,7 +126,7 @@ final class VideoEncoder {
         return sets
     }
 
-    private func handle(_ sb: CMSampleBuffer) {
+    private func handle(_ sb: CMSampleBuffer, isHEVC: Bool) {
         guard let block = CMSampleBufferGetDataBuffer(sb),
               let fmt = CMSampleBufferGetFormatDescription(sb) else { return }
 
@@ -117,7 +139,7 @@ final class VideoEncoder {
         let startCode: [UInt8] = [0, 0, 0, 1]
         var out = Data()
         if isKey {
-            for ps in parameterSets(fmt) { out.append(contentsOf: startCode); out.append(ps) }
+            for ps in parameterSets(fmt, isHEVC: isHEVC) { out.append(contentsOf: startCode); out.append(ps) }
         }
 
         var total = 0
@@ -139,7 +161,8 @@ final class VideoEncoder {
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-        let us = UInt64(max(0, CMTimeGetSeconds(pts) * 1_000_000))
+        let sec = CMTimeGetSeconds(pts)
+        let us = (sec.isFinite && sec > 0) ? UInt64(sec * 1_000_000) : 0
         onFrame?(out, isKey, us)
     }
 }

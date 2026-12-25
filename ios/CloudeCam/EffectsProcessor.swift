@@ -22,6 +22,8 @@ struct EffectSettings {
     var saturation: Double = 1
     var contrast: Double = 1
     var sharpness: Double = 0
+    /// Target width/height aspect ratio for software center-crop fallback (nil when hardware crop handles it or Off).
+    var softwareCropAspect: Double?
 }
 
 struct LUTData {
@@ -29,12 +31,13 @@ struct LUTData {
     let data: Data   // RGBA float32
 }
 
-/// Person segmentation + compositing + colour grading. Runs on the capture queue.
+/// Person segmentation + compositing + colour grading + optional software center-crop fallback. Runs on the capture queue.
 final class EffectsProcessor {
     private let context: CIContext
     private let seqHandler = VNSequenceRequestHandler()
     private let segRequest: VNGeneratePersonSegmentationRequest
     private var lastMask: CIImage?
+    private var lastMaskExtent: CGRect = .zero
     private var frameIndex = 0
     private var pool: CVPixelBufferPool?
     private var poolSize = (0, 0)
@@ -63,24 +66,36 @@ final class EffectsProcessor {
         return settings
     }
 
-    /// Returns the input buffer untouched when no effect is active.
+    /// Returns the input buffer untouched when no effect or crop is active.
     func process(_ input: CVPixelBuffer, fps: Int) -> CVPixelBuffer {
         let s = snapshot()
         let needsGrade = s.lut != nil || s.brightness != 0 || s.saturation != 1 || s.contrast != 1 || s.sharpness != 0
-        if s.background == .none && !needsGrade { return input }
+        let inW = CVPixelBufferGetWidth(input), inH = CVPixelBufferGetHeight(input)
+        let cropRect = Self.computeCropRect(width: inW, height: inH, aspect: s.softwareCropAspect)
+        let needsCrop = cropRect != nil
+
+        if s.background == .none && !needsGrade && !needsCrop {
+            lastMask = nil
+            lastMaskExtent = .zero
+            return input
+        }
 
         var image = CIImage(cvPixelBuffer: input)
         let extent = image.extent
 
         if s.background != .none {
             frameIndex += 1
-            let stride = fps > 60 ? 4 : (fps > 30 ? 3 : 2)   // segmentation is the heaviest effect: run it less often at high fps
-            if lastMask == nil || frameIndex % stride == 0 {
+            let stride = fps > 60 ? 4 : (fps > 30 ? 3 : 2)
+            if lastMask == nil || lastMaskExtent != extent || frameIndex % stride == 0 {
                 lastMask = personMask(for: input, extent: extent)
+                lastMaskExtent = extent
             }
             if let mask = lastMask {
                 image = composite(image, mask: mask, settings: s, extent: extent)
             }
+        } else if lastMask != nil {
+            lastMask = nil
+            lastMaskExtent = .zero
         }
 
         if let lut = s.lut {
@@ -108,9 +123,36 @@ final class EffectsProcessor {
             image = sh.outputImage ?? image
         }
 
-        guard let dst = makeBuffer(width: CVPixelBufferGetWidth(input), height: CVPixelBufferGetHeight(input)) else { return input }
+        var outW = inW, outH = inH
+        if let cr = cropRect {
+            image = image.cropped(to: cr)
+                .transformed(by: CGAffineTransform(translationX: -cr.origin.x, y: -cr.origin.y))
+            outW = Int(cr.width)
+            outH = Int(cr.height)
+        }
+
+        guard let dst = makeBuffer(width: outW, height: outH) else { return input }
         context.render(image, to: dst)
         return dst
+    }
+
+    private static func computeCropRect(width: Int, height: Int, aspect: Double?) -> CGRect? {
+        guard let aspect, aspect > 0.1, width >= 4, height >= 4 else { return nil }
+        let cur = Double(width) / Double(height)
+        if abs(cur - aspect) < 0.02 { return nil }
+        var cw: Int, ch: Int
+        if cur > aspect {
+            ch = height & ~1
+            cw = Int((Double(ch) * aspect).rounded()) & ~1
+        } else {
+            cw = width & ~1
+            ch = Int((Double(cw) / aspect).rounded()) & ~1
+        }
+        cw = max(2, min(cw, width & ~1))
+        ch = max(2, min(ch, height & ~1))
+        let ox = ((width - cw) / 2) & ~1
+        let oy = ((height - ch) / 2) & ~1
+        return CGRect(x: ox, y: oy, width: cw, height: ch)
     }
 
     // MARK: segmentation
@@ -120,9 +162,9 @@ final class EffectsProcessor {
             try seqHandler.perform([segRequest], on: pb)
             guard let m = segRequest.results?.first?.pixelBuffer else { return nil }
             var mask = CIImage(cvPixelBuffer: m)
+            guard mask.extent.width > 0, mask.extent.height > 0 else { return nil }
             mask = mask.transformed(by: CGAffineTransform(scaleX: extent.width / mask.extent.width,
                                                           y: extent.height / mask.extent.height))
-            // slight feather for softer edges
             return mask.clampedToExtent().applyingGaussianBlur(sigma: 2).cropped(to: extent)
         } catch {
             return nil
@@ -137,10 +179,10 @@ final class EffectsProcessor {
             let bg = image.clampedToExtent().applyingGaussianBlur(sigma: s.blurRadius).cropped(to: extent)
             return blendWithMask(foreground: image, background: bg, mask: mask)
         case .replace:
-            let bg = s.replacementImage.map { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
+            let bg = s.replacementImage.flatMap { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
             return blendWithMask(foreground: image, background: bg, mask: mask)
         case .chroma:
-            let bg = s.replacementImage.map { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
+            let bg = s.replacementImage.flatMap { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
             let keyed = chromaKey(image)
             return keyed.composited(over: bg).cropped(to: extent)
         }
@@ -162,7 +204,8 @@ final class EffectsProcessor {
         return d.outputImage ?? b
     }
 
-    private func aspectFill(_ img: CIImage, to rect: CGRect) -> CIImage {
+    private func aspectFill(_ img: CIImage, to rect: CGRect) -> CIImage? {
+        guard img.extent.width > 0, img.extent.height > 0, rect.width > 0, rect.height > 0 else { return nil }
         let scale = max(rect.width / img.extent.width, rect.height / img.extent.height)
         let scaled = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let dx = (rect.width - scaled.extent.width) / 2 - scaled.extent.origin.x
@@ -233,16 +276,19 @@ enum CubeLUTParser {
         var size = 0
         var values: [Float] = []
         for raw in text.split(whereSeparator: \.isNewline) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            if line.hasPrefix("LUT_3D_SIZE") {
-                size = Int(line.split(separator: " ").last ?? "") ?? 0
+            let uncommented = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let line = uncommented.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            if parts.first == "LUT_3D_SIZE", let n = parts.dropFirst().first.flatMap({ Int($0) }), n >= 2 {
+                size = n
+                values.removeAll(keepingCapacity: true)
                 values.reserveCapacity(size * size * size * 4)
                 continue
             }
             if line.first?.isLetter == true { continue }   // TITLE, DOMAIN_MIN, ...
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).compactMap { Float($0) }
-            if parts.count == 3 { values.append(contentsOf: [parts[0], parts[1], parts[2], 1]) }
+            let nums = parts.compactMap { Float($0) }
+            if nums.count == 3 { values.append(contentsOf: [nums[0], nums[1], nums[2], 1]) }
         }
         guard size >= 2, values.count == size * size * size * 4 else { return nil }
         return LUTData(size: size, data: values.withUnsafeBufferPointer { Data(buffer: $0) })

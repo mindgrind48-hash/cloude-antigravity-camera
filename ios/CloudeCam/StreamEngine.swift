@@ -14,16 +14,16 @@ final class StreamEngine: ObservableObject {
     @Published var mode = VideoMode(width: 1920, height: 1080) { didSet { if mode != oldValue { modeChanged() } } }
     @Published var fps = 30 { didSet { if fps != oldValue { reconfigure() } } }
     @Published var options: [ModeOption] = []
-    /// Center Stage front camera crop: 0 16:9, 1 9:16, 2 1:1, 3 4:3, 4 3:4 (sensor crop, not rotation)
-    @Published var crop = 0 { didSet { camera.setCrop(crop) } }
-    /// 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped (no need to physically rotate the phone)
-    @Published var orientation = 0 { didSet { camera.setRotation(CGFloat(orientation * 90)) } }
+    /// Center Stage front camera crop: 0 16:9, 1 9:16, 2 1:1, 3 4:3, 4 3:4 (hardware sensor crop on iPhone 17+, center-crop fallback otherwise).
+    @Published var crop = 0 { didSet { if crop != oldValue { camera.setCrop(crop) } } }
+    /// 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped
+    @Published var orientation = 0 { didSet { if orientation != oldValue { camera.setRotation(CGFloat(orientation * 90)) } } }
     @Published var mirrored = false { didSet { if mirrored != oldValue { reconfigure() } } }
 
     // encoder
     @Published var codec: VideoCodec = .hevc { didSet { if codec != oldValue { reconfigureEncoder() } } }
-    @Published var autoBitrate = true { didSet { reconfigureEncoder() } }
-    @Published var bitrateMbps = 30.0 { didSet { if !autoBitrate { reconfigureEncoder() } } }
+    @Published var autoBitrate = true { didSet { if autoBitrate != oldValue { reconfigureEncoder() } } }
+    @Published var bitrateMbps = 30.0 { didSet { if !autoBitrate && bitrateMbps != oldValue { reconfigureEncoder() } } }
     @Published var effectiveBitrateMbps = 0.0
 
     // cinematic aperture (software f-number)
@@ -33,25 +33,47 @@ final class StreamEngine: ObservableObject {
 
     // camera controls
     static let stabModes: [(String, AVCaptureVideoStabilizationMode)] = [
-        ("Off", .off), ("Low Latency", .lowLatency), ("Standard", .standard), ("Cinematic", .cinematic), ("Cinematic Extended", .cinematicExtended),
-        ("Cinematic Ext. Enhanced", .cinematicExtendedEnhanced), ("Preview Optimized", .previewOptimized), ("Auto", .auto)]
-    /// Index into stabModes. Off by default: every stabilization mode except Off buffers frames and adds latency.
-    @Published var stabilization = 0 { didSet { camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1) } }
+        ("Off", .off), ("Low Latency", .lowLatency), ("Standard", .standard), ("Cinematic", .cinematic),
+        ("Cinematic Extended", .cinematicExtended), ("Cinematic Ext. Enhanced", .cinematicExtendedEnhanced),
+        ("Preview Optimized", .previewOptimized), ("Auto", .auto)
+    ]
+    /// Off by default: every stabilization mode except Off buffers frames and adds latency.
+    @Published var stabilization = 0 {
+        didSet { camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1) }
+    }
     @Published var zoomRange: ClosedRange<Double> = 1...10
-    @Published var lowLightBoost = true { didSet { camera.setLowLightBoost(lowLightBoost) } }
-    @Published var videoHDR = false { didSet { camera.setVideoHDR(videoHDR); if videoHDR != oldValue { reconfigure() } } }
-    @Published var centerStage = false { didSet { camera.setCenterStage(centerStage) } }
+    @Published var lowLightBoost = true { didSet { if lowLightBoost != oldValue { camera.setLowLightBoost(lowLightBoost) } } }
+    @Published var videoHDR = false {
+        didSet {
+            if videoHDR != oldValue {
+                camera.setVideoHDR(videoHDR)
+                reconfigure()
+            }
+        }
+    }
+    @Published var centerStage = false { didSet { if centerStage != oldValue { camera.setCenterStage(centerStage) } } }
     @Published var zoom = 1.0 { didSet { camera.setZoom(CGFloat(zoom)) } }
-    /// Flash/torch brightness 0...100 %
     @Published var torchPct = 0.0 { didSet { camera.setTorchLevel(Float(torchPct / 100)) } }
-    @Published var lockExposure = false { didSet { applyExposure() } }
-    @Published var lockFocus = false { didSet { applyFocus() } }
-    @Published var dimScreen = false { didSet { setDim(dimScreen); if !dimScreen { lastActivity = CACurrentMediaTime() } } }
-    /// Screen goes fully black (AMOLED pixels off) after one minute without a touch while streaming.
+    @Published var lockExposure = false { didSet { if lockExposure != oldValue { applyExposure() } } }
+    @Published var lockFocus = false { didSet { if lockFocus != oldValue { applyFocus() } } }
+    @Published var dimScreen = false {
+        didSet {
+            guard dimScreen != oldValue else { return }
+            setDim(dimScreen)
+            if !dimScreen { lastActivity = CACurrentMediaTime() }
+        }
+    }
+    /// Blanks screen and removes preview layer after 1 minute of active PC streaming with no touch (saves GPU/power).
+    /// Never blanks while disconnected / setting up the camera.
     @Published var autoDim = true
     private var lastActivity = CACurrentMediaTime()
     private var autoDimTimer: Timer?
+    private var statsTimer: Timer?
+    private var savedBrightness: CGFloat = 0.5
+    private var isBrightnessZeroed = false
+
     func touch() { lastActivity = CACurrentMediaTime() }
+
     private func startAutoDim() {
         autoDimTimer?.invalidate()
         autoDimTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -59,14 +81,15 @@ final class StreamEngine: ObservableObject {
             if CACurrentMediaTime() - self.lastActivity >= 60 { self.dimScreen = true }
         }
     }
+
     @Published var exposureBias = 0.0 { didSet { camera.setExposureBias(Float(exposureBias)) } }
-    @Published var manualExposure = false { didSet { applyExposure() } }
-    @Published var iso = 200.0 { didSet { applyExposure() } }
-    @Published var shutterDenominator = 60.0 { didSet { applyExposure() } }
-    @Published var manualFocus = false { didSet { applyFocus() } }
-    @Published var focusPosition = 0.5 { didSet { applyFocus() } }
-    @Published var manualWB = false { didSet { applyWB() } }
-    @Published var kelvin = 5000.0 { didSet { applyWB() } }
+    @Published var manualExposure = false { didSet { if manualExposure != oldValue { applyExposure() } } }
+    @Published var iso = 200.0 { didSet { if manualExposure { applyExposure() } } }
+    @Published var shutterDenominator = 60.0 { didSet { if manualExposure { applyExposure() } } }
+    @Published var manualFocus = false { didSet { if manualFocus != oldValue { applyFocus() } } }
+    @Published var focusPosition = 0.5 { didSet { if manualFocus { applyFocus() } } }
+    @Published var manualWB = false { didSet { if manualWB != oldValue { applyWB() } } }
+    @Published var kelvin = 5000.0 { didSet { if manualWB { applyWB() } } }
 
     // effects
     @Published var background: BackgroundMode = .none { didSet { effects.update { $0.background = self.background } } }
@@ -93,24 +116,30 @@ final class StreamEngine: ObservableObject {
     private var droppedFps = 0
     private var encW = 0, encH = 0
     private var capFps = 0, encFps = 0
-    private var lastDiag = ""
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
 
     init() {
-        defer { startAutoDim() }
+        startAutoDim()
+        encoder.onError = { [weak self] msg in
+            DispatchQueue.main.async { self?.status = msg }
+        }
         encoder.onFrame = { [weak self] data, isKey, pts in
             guard let self else { return }
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
             let pkt = makeVideoPacket(annexB: data, isKey: isKey, ptsUs: pts)
             if !self.server.send(pkt, droppable: !isKey) {
                 self.countLock.lock(); self.dropCount += 1; self.countLock.unlock()
-                // A dropped P-frame breaks the chain: ask for a key frame, but at most once a second
-                // (asking for one on every drop floods the link with big frames and cuts the frame rate).
                 let now = CACurrentMediaTime()
                 if now - self.lastKeyRequest > 1 { self.lastKeyRequest = now; self.encoder.requestKeyFrame() }
             }
+        }
+        camera.onNeedReconfigure = { [weak self] in
+            self?.reconfigure()
+        }
+        camera.onSoftwareCrop = { [weak self] aspect in
+            self?.effects.update { $0.softwareCropAspect = aspect }
         }
         camera.onFrame = { [weak self] pb, pts in
             guard let self, self.server.isConnected else { return }
@@ -121,25 +150,40 @@ final class StreamEngine: ObservableObject {
             let changed = (w != self.encW || h != self.encH)
             if changed { self.encW = w; self.encH = h }
             self.countLock.unlock()
-            if changed {   // real buffer size differs from what the encoder/PC were told (rotation, square-sensor crop...)
+            if changed {
                 DispatchQueue.main.async { self.reconfigureEncoder() }
                 return
             }
             self.encoder.encode(out, pts: pts)
         }
-        camera.onHardwareZoom = { [weak self] v in self?.zoom = v }
+        camera.onHardwareZoom = { [weak self] v in
+            guard let self else { return }
+            self.zoom = max(self.zoomRange.lowerBound, min(v, self.zoomRange.upperBound))
+        }
         camera.onHardwareAperture = { [weak self] v in
             guard let self, self.cinematicActive else { return }
             self.aperture = min(max(v, self.apertureRange.lowerBound), self.apertureRange.upperBound)
         }
         server.onConnect = { [weak self] in
-            DispatchQueue.main.async { self?.connected = true; self?.lastActivity = CACurrentMediaTime(); self?.status = "PC connected" }
-            self?.sendHello()
-            DispatchQueue.main.async { self?.sendState() }
-            self?.encoder.requestKeyFrame()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.connected = true
+                self.lastActivity = CACurrentMediaTime()
+                self.status = "PC connected"
+                self.sendHello()
+                self.sendState()
+                self.encoder.requestKeyFrame()
+            }
         }
         server.onDisconnect = { [weak self] in
-            DispatchQueue.main.async { self?.connected = false; self?.status = "Waiting for PC" }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.connected = false
+                self.status = "Waiting for PC"
+                // Wake screen back up when PC stops using the camera so setup controls are visible again.
+                if self.dimScreen { self.dimScreen = false }
+                self.lastActivity = CACurrentMediaTime()
+            }
         }
         server.onControl = { [weak self] data in
             guard let s = String(data: data, encoding: .utf8) else { return }
@@ -166,21 +210,31 @@ final class StreamEngine: ObservableObject {
                 self.statePending = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.statePending = false; self.sendState() }
             }.store(in: &bag)
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.countLock.lock()
             let c = self.capCount, e = self.encCount, dr = self.dropCount
             self.capCount = 0; self.encCount = 0; self.dropCount = 0
             self.droppedFps = dr
-            self.countLock.unlock()
             self.capFps = c; self.encFps = e
+            self.countLock.unlock()
             self.sendState()
         }
         NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.thermalState = ProcessInfo.processInfo.thermalState
             self?.objectWillChange.send()
         }
-        UIApplication.shared.isIdleTimerDisabled = true   // keep the phone awake while streaming
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.restoreBrightnessTemporarily()
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.restoreBrightnessTemporarily()
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if self.dimScreen && self.connected { self.setDim(true) }
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
@@ -189,18 +243,29 @@ final class StreamEngine: ObservableObject {
                 self.refreshOptions()
                 self.reconfigure()
                 self.status = "Waiting for PC"
-            } else { self.status = "Camera permission denied" }
+            } else {
+                self.status = "Camera permission denied"
+            }
         }
+    }
+
+    deinit {
+        autoDimTimer?.invalidate()
+        statsTimer?.invalidate()
+        restoreBrightnessTemporarily()
+        server.stop()
+        camera.stop()
     }
 
     // MARK: capability handling
 
     private func refreshOptions() {
         options = CameraController.availableModes(lens: lens, cinematic: cinematic)
-        if options.isEmpty { status = cinematic ? "No Cinematic formats on \(lens.rawValue) (iOS 26 needed)" : "No video formats found" }
+        if options.isEmpty {
+            status = cinematic ? "No Cinematic formats on \(lens.rawValue) (iOS 26 needed)" : "No video formats found"
+        }
         suppress = true
         if !options.contains(where: { $0.mode == mode }) {
-            // prefer 1080p, else the largest
             mode = options.first(where: { $0.mode.height == 1080 })?.mode ?? options.last?.mode ?? mode
         }
         if !fpsOptions.contains(fps) { fps = fpsOptions.contains(30) ? 30 : (fpsOptions.first ?? 30) }
@@ -225,9 +290,9 @@ final class StreamEngine: ObservableObject {
 
     private func reconfigure() {
         guard started, !suppress else { return }
-        camera.setStabilization(Self.stabModes[stabilization].1)
+        camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1)
         camera.setRotation(CGFloat(orientation * 90))
-        camera.setCrop(crop)
+        camera.prepareCrop(crop)
         camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps, hdr: videoHDR,
                          mirrored: mirrored) { [weak self] r in
             guard let self else { return }
@@ -237,10 +302,14 @@ final class StreamEngine: ObservableObject {
                 self.aperture = Double(r.apertureDefault ?? range.lowerBound)
             }
             if self.cinematic && !r.cinematicActive && r.ok {
-                self.lastDiag = r.diag
                 self.status = "Cinematic OFF: iOS refused it for \(self.lens.rawValue) \(self.mode.label)@\(self.fps) [\(r.diag)]"
-            } else if r.cinematicActive { self.status = "Cinematic ON" }
-            if !r.ok { self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"; return }
+            } else if r.cinematicActive {
+                self.status = "Cinematic ON"
+            }
+            if !r.ok {
+                self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"
+                return
+            }
             self.reconfigureEncoder()
             self.camera.setZoom(CGFloat(self.zoom))
             self.camera.setExposureBias(Float(self.exposureBias))
@@ -251,14 +320,24 @@ final class StreamEngine: ObservableObject {
 
     private func reconfigureEncoder() {
         guard started else { return }
-        countLock.lock(); let sw = encW > 0 ? encW : mode.width, sh = encH > 0 ? encH : mode.height; countLock.unlock()
+        countLock.lock()
+        let sw = encW > 0 ? encW : mode.width
+        let sh = encH > 0 ? encH : mode.height
+        countLock.unlock()
+        // H.264 hardware encoders reject > 4096 dimensions (e.g. 4224px square sensor); auto-switch to HEVC if needed.
+        if codec == .h264 && (sw > 4096 || sh > 4096) {
+            suppress = true
+            codec = .hevc
+            suppress = false
+            status = "Switched to HEVC (\(sw)x\(sh) exceeds H.264 4096px limit)"
+        }
         let pixels = Double(sw * sh)
         let bpp = codec == .hevc ? 0.05 : 0.09
         let auto = min(120, max(6, pixels * Double(fps) * bpp / 1_000_000))
         effectiveBitrateMbps = autoBitrate ? auto : bitrateMbps
         encoder.configure(codec: codec, width: sw, height: sh, fps: fps,
                           bitrate: Int(effectiveBitrateMbps * 1_000_000))
-        server.sendBudgetBytes = max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))   // ~400 ms of data
+        server.sendBudgetBytes = max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))
         sendHello()
     }
 
@@ -266,8 +345,16 @@ final class StreamEngine: ObservableObject {
     private var streamH: Int { countLock.lock(); defer { countLock.unlock() }; return encH > 0 ? encH : mode.height }
 
     private func sendHello() {
-        let json = "{\"v\":1,\"name\":\"\(UIDevice.current.name)\",\"width\":\(streamW),\"height\":\(streamH),\"fps\":\(fps),\"codec\":\"\(codec.wire)\"}"
-        server.send(makePacket(type: .hello, payload: Data(json.utf8)), droppable: false)
+        let d: [String: Any] = [
+            "v": 1,
+            "name": UIDevice.current.name,
+            "width": streamW,
+            "height": streamH,
+            "fps": fps,
+            "codec": codec.wire
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
+        server.send(makePacket(type: .hello, payload: data), droppable: false)
     }
 
     // MARK: manual controls
@@ -283,13 +370,25 @@ final class StreamEngine: ObservableObject {
         else { camera.setAutoFocus() }
     }
 
-    private var savedBrightness: CGFloat = 0.5
     private func setDim(_ on: Bool) {
-        if on { savedBrightness = UIScreen.main.brightness; UIScreen.main.brightness = 0 }
-        else { UIScreen.main.brightness = savedBrightness }
+        if on {
+            if !isBrightnessZeroed {
+                let cur = UIScreen.main.brightness
+                if cur > 0.05 { savedBrightness = cur }
+                isBrightnessZeroed = true
+            }
+            UIScreen.main.brightness = 0
+        } else {
+            restoreBrightnessTemporarily()
+        }
     }
 
-    /// Back to a clean, low-latency baseline (keeps lens/resolution/codec).
+    private func restoreBrightnessTemporarily() {
+        guard isBrightnessZeroed else { return }
+        isBrightnessZeroed = false
+        UIScreen.main.brightness = max(0.1, savedBrightness)
+    }
+
     func resetDefaults() {
         zoom = 1; exposureBias = 0; manualExposure = false; manualFocus = false; manualWB = false
         lockExposure = false; lockFocus = false; torchPct = 0
@@ -297,6 +396,7 @@ final class StreamEngine: ObservableObject {
         stabilization = 0; lowLightBoost = true; videoHDR = false; centerStage = false
         orientation = 0; crop = 0; mirrored = false; dimScreen = false
     }
+
     private func applyWB() {
         if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
     }
@@ -343,56 +443,64 @@ final class StreamEngine: ObservableObject {
         case "fps": if let n { let f = Int(n); if fpsOptions.contains(f) { fps = f } }
         case "codec": if let s = v as? String { codec = (s == "H.264") ? .h264 : .hevc }
         case "autoBitrate": autoBitrate = b
-        case "bitrate": if let n { bitrateMbps = n }
+        case "bitrate": if let n { bitrateMbps = max(4, min(200, n)) }
         case "stab": if let n { stabilization = max(0, min(Self.stabModes.count - 1, Int(n))) }
         case "lowLight": lowLightBoost = b
         case "hdr": videoHDR = b
         case "centerStage": centerStage = b
-        case "zoom": if let n { zoom = n }
+        case "zoom": if let n { zoom = max(zoomRange.lowerBound, min(n, zoomRange.upperBound)) }
         case "torchPct": if let n { torchPct = max(0, min(100, n)) }
         case "lockExposure": lockExposure = b
         case "lockFocus": lockFocus = b
         case "dim": dimScreen = b
         case "autoDim": autoDim = b; lastActivity = CACurrentMediaTime()
-        case "contrast": if let n { contrast = n }
-        case "sharp": if let n { sharpness = n }
-        case "crop": if let n { crop = max(0, min(4, Int(n))) }
-        case "ev": if let n { exposureBias = n }
+        case "contrast": if let n { contrast = max(0.5, min(1.8, n)) }
+        case "sharp": if let n { sharpness = max(0, min(2, n)) }
+        case "crop": if let n { crop = max(0, min(CameraController.cropNames.count - 1, Int(n))) }
+        case "ev": if let n { exposureBias = max(-3, min(3, n)) }
         case "manualExp": manualExposure = b
-        case "iso": if let n { iso = n }
-        case "shutter": if let n { shutterDenominator = n }
+        case "iso": if let n { iso = max(25, min(3200, n)) }
+        case "shutter": if let n { shutterDenominator = max(30, min(1000, n)) }
         case "manualFocus": manualFocus = b
-        case "focus": if let n { focusPosition = n }
+        case "focus": if let n { focusPosition = max(0, min(1, n)) }
         case "manualWB": manualWB = b
-        case "kelvin": if let n { kelvin = n }
-        case "aperture": if let n { aperture = n }
+        case "kelvin": if let n { kelvin = max(2500, min(8000, n)) }
+        case "aperture": if let n { aperture = max(apertureRange.lowerBound, min(n, apertureRange.upperBound)) }
         case "angle": if let n { orientation = max(0, min(3, Int(n))) }
         case "mirror": mirrored = b
         case "bg": if let s = v as? String, let m = BackgroundMode(rawValue: s) { background = m }
-        case "blur": if let n { blurRadius = n }
-        case "bright": if let n { brightness = n }
-        case "sat": if let n { saturation = n }
+        case "blur": if let n { blurRadius = max(4, min(50, n)) }
+        case "bright": if let n { brightness = max(-0.5, min(0.5, n)) }
+        case "sat": if let n { saturation = max(0, min(2, n)) }
         default: break
         }
     }
 
-    /// Full snapshot of every control so the PC app can mirror the phone UI.
     func sendState() {
         guard server.isConnected else { return }
+        countLock.lock()
+        let cf = capFps, ef = encFps, df = droppedFps, ew = encW, eh = encH
+        countLock.unlock()
+        let availLenses = Lens.allCases.filter { $0.device(cinematic: cinematic) != nil }.map(\.rawValue)
         let d: [String: Any] = [
-            "lens": lens.rawValue, "lenses": Lens.allCases.map(\.rawValue),
+            "lens": lens.rawValue, "lenses": availLenses,
             "cinematic": cinematic, "cinematicActive": cinematicActive,
             "mode": mode.id, "modes": options.map { $0.mode.id }, "modeLabels": options.map { $0.mode.label },
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
-            "stab": stabilization, "stabActive": camera.activeStabName, "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound, "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
-            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus, "dim": dimScreen, "autoDim": autoDim, "contrast": contrast, "sharp": sharpness, "crop": crop, "dropped": droppedFps, "ev": exposureBias,
+            "stab": stabilization, "stabActive": camera.activeStabName,
+            "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound,
+            "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
+            "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus,
+            "dim": dimScreen, "autoDim": autoDim, "contrast": contrast, "sharp": sharpness,
+            "crop": crop, "dropped": df, "ev": exposureBias,
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
             "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,
-            "angle": orientation, "capFps": capFps, "encFps": encFps, "encW": encW, "encH": encH, "mirror": mirrored,
+            "angle": orientation, "capFps": cf, "encFps": ef, "encW": ew, "encH": eh, "mirror": mirrored,
             "bg": background.rawValue, "blur": blurRadius, "bright": brightness, "sat": saturation,
-            "status": status + (thermalState.rawValue >= 2 ? "  [PHONE HOT - lower fps/resolution or turn on Dim screen]" : ""), "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive,
+            "status": status + (thermalState.rawValue >= 2 ? "  [PHONE HOT - lower fps/resolution or blank screen]" : ""),
+            "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
         server.send(makePacket(type: .state, payload: data), droppable: false)

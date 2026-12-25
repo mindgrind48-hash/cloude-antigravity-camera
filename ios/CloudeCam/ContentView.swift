@@ -4,14 +4,21 @@ import PhotosUI
 
 struct PreviewView: UIViewRepresentable {
     let session: AVCaptureSession
-    var enabled = true
     func makeUIView(context: Context) -> PreviewUIView {
         let v = PreviewUIView()
         v.previewLayer.session = session
         v.previewLayer.videoGravity = .resizeAspect
         return v
     }
-    func updateUIView(_ uiView: PreviewUIView, context: Context) { uiView.previewLayer.connection?.isEnabled = enabled }
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        if uiView.previewLayer.session !== session { uiView.previewLayer.session = session }
+        uiView.previewLayer.connection?.isEnabled = true
+    }
+    /// Disconnect preview layer completely when torn down (saves GPU during long blanked PC sessions).
+    static func dismantleUIView(_ uiView: PreviewUIView, coordinator: ()) {
+        uiView.previewLayer.connection?.isEnabled = false
+        uiView.previewLayer.session = nil
+    }
 }
 
 final class PreviewUIView: UIView {
@@ -27,33 +34,44 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                Group { if !e.dimScreen { PreviewView(session: e.camera.session, enabled: true) } }   // preview layer removed entirely while blacked out (saves GPU)
-                    .contentShape(Rectangle())
-                    .onTapGesture { p in
-                        e.tapFocus(CGPoint(x: p.x / geo.size.width, y: p.y / geo.size.height))
-                    }
-            }.ignoresSafeArea()
             if !e.dimScreen {
-            VStack(spacing: 8) {
-                statusBar
-                if showPanel { controls }
-                Button(showPanel ? "Hide controls" : "Show controls") { showPanel.toggle() }
+                GeometryReader { geo in
+                    PreviewView(session: e.camera.session)
+                        .contentShape(Rectangle())
+                        .onTapGesture { p in
+                            guard geo.size.width > 0, geo.size.height > 0 else { return }
+                            e.touch()
+                            e.tapFocus(CGPoint(x: p.x / geo.size.width, y: p.y / geo.size.height))
+                        }
+                }.ignoresSafeArea()
+
+                VStack(spacing: 8) {
+                    statusBar
+                    if showPanel { controls }
+                    Button(showPanel ? "Hide controls" : "Show controls") {
+                        e.touch()
+                        showPanel.toggle()
+                    }
                     .font(.footnote)
-            }
-            .padding(10)
-            .background(Color.black.opacity(0.65))
+                }
+                .padding(10)
+                .background(Color.black.opacity(0.68))
             }
         }
-        .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in e.touch() })
+        .background(Color.black.ignoresSafeArea())
+        .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in
+            if !e.dimScreen { e.touch() }
+        })
         .statusBarHidden(e.dimScreen)
         .persistentSystemOverlays(e.dimScreen ? .hidden : .automatic)
         .overlay {
             if e.dimScreen {
+                // Pure black OLED-off overlay while PC streams (zero UI, zero preview layer -> saves GPU).
+                // Tap anywhere to wake back up for another minute.
                 Color.black.ignoresSafeArea().onTapGesture { e.dimScreen = false }
             }
         }
-        .fileImporter(isPresented: $showLUTPicker, allowedContentTypes: [.data, .plainText]) { result in
+        .fileImporter(isPresented: $showLUTPicker, allowedContentTypes: [.data, .plainText, .item]) { result in
             if case .success(let url) = result { e.importLUT(from: url) }
         }
         .onChange(of: photoItem) { _, item in
@@ -68,7 +86,7 @@ struct ContentView: View {
     private var statusBar: some View {
         HStack {
             Circle().fill(e.connected ? .green : .orange).frame(width: 10, height: 10)
-            Text(e.status).font(.subheadline.bold())
+            Text(e.status).font(.subheadline.bold()).lineLimit(1)
             Spacer()
             Text(e.addresses.joined(separator: "  ")).font(.caption.monospaced())
         }
@@ -120,17 +138,23 @@ struct ContentView: View {
                 slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
                 slider("Flash \(Int(e.torchPct))%", $e.torchPct, 0...100)
                 HStack {
-                    Picker("Crop", selection: $e.crop) { ForEach(0..<CameraController.cropNames.count, id: \.self) { Text(CameraController.cropNames[$0]).tag($0) } }.pickerStyle(.menu)
-                    Picker("Rotate", selection: $e.orientation) { Text("0°").tag(0); Text("90°").tag(1); Text("180°").tag(2); Text("270°").tag(3) }.pickerStyle(.menu)
+                    Picker("Crop", selection: $e.crop) {
+                        ForEach(0..<CameraController.cropNames.count, id: \.self) { Text(CameraController.cropNames[$0]).tag($0) }
+                    }.pickerStyle(.menu)
+                    Picker("Rotate", selection: $e.orientation) {
+                        Text("0°").tag(0); Text("90°").tag(1); Text("180°").tag(2); Text("270°").tag(3)
+                    }.pickerStyle(.menu)
                     Toggle("Mirror", isOn: $e.mirrored)
                 }.font(.footnote)
                 HStack {
                     Toggle("Lock AE", isOn: $e.lockExposure)
                     Toggle("Lock AF", isOn: $e.lockFocus)
-                    Toggle("Dim screen", isOn: $e.dimScreen)
+                    Toggle("Blank screen", isOn: $e.dimScreen)
                 }.font(.footnote)
-                Toggle("Auto black screen after 1 min", isOn: $e.autoDim).font(.footnote)
-                if !e.camera.unsupportedNote.isEmpty { Text(e.camera.unsupportedNote).font(.caption2).foregroundStyle(.orange) }
+                Toggle("Auto blank screen after 1 min (PC connected)", isOn: $e.autoDim).font(.footnote)
+                if !e.camera.unsupportedNote.isEmpty {
+                    Text(e.camera.unsupportedNote).font(.caption2).foregroundStyle(.orange)
+                }
 
                 Divider()
                 Toggle("Manual exposure", isOn: $e.manualExposure)

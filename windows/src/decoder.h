@@ -62,7 +62,9 @@ public:
     }
 
     void Reset() {
-        mft_.Reset(); staging_.Reset(); staging2_.Reset(); havePrev_ = false; mgr_.Reset(); ctx_.Reset(); dev_.Reset();
+        mft_.Reset(); staging_.Reset(); staging2_.Reset();
+        havePrev_ = false; flip_ = false; prevT_ = 0; stagingW_ = 0; stagingH_ = 0;
+        mgr_.Reset(); ctx_.Reset(); dev_.Reset();
         useD3D_ = false;
     }
     bool Ready() const { return mft_ != nullptr; }
@@ -125,7 +127,7 @@ private:
             GUID sub{};
             t->GetGUID(MF_MT_SUBTYPE, &sub);
             if (sub == MFVideoFormat_NV12) {
-                if (FAILED(mft_->SetOutputType(0, t.Get(), 0))) return false;
+                if (FAILED(mft_->SetOutputType(0, t.Get(), 0))) continue;
                 UINT32 cw = 0, ch = 0;
                 MFGetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, &cw, &ch);
                 codedW_ = cw; codedH_ = ch;
@@ -150,9 +152,11 @@ private:
             ComPtr<IMFSample> own;
             const bool provides = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
             if (!provides) {
+                DWORD sz = info.cbSize ? info.cbSize : (codedW_ * codedH_ * 3 / 2);
+                if (sz == 0) return;
                 ComPtr<IMFMediaBuffer> mb;
-                MFCreateMemoryBuffer(info.cbSize ? info.cbSize : codedW_ * codedH_ * 3 / 2, &mb);
-                MFCreateSample(&own);
+                if (FAILED(MFCreateMemoryBuffer(sz, &mb))) return;
+                if (FAILED(MFCreateSample(&own))) return;
                 own->AddBuffer(mb.Get());
                 out.pSample = own.Get();
             }
@@ -162,7 +166,7 @@ private:
             if (provides && out.pSample) provided.Attach(out.pSample);
             if (out.pEvents) { out.pEvents->Release(); out.pEvents = nullptr; }
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { SelectNV12Output(); continue; }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { if (!SelectNV12Output()) return; continue; }
             if (FAILED(hr)) return;
 
             IMFSample* s = provides ? provided.Get() : own.Get();

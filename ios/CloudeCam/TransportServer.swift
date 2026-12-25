@@ -9,15 +9,18 @@ final class TransportServer {
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onControl: ((Data) -> Void)?
-    /// Max queued bytes before droppable (P) frames are discarded; scaled to the bitrate by the engine.
-    var sendBudgetBytes = 400_000
 
     private let queue = DispatchQueue(label: "cloudecam.net")
     private var connection: NWConnection?
-    // Guarded by stateLock (NOT queue.sync: the NWConnection state handler runs on `queue`,
-    // and the engine calls send() from inside onConnect -> queue.sync there is a deadlock/crash).
     private let stateLock = NSLock()
     private var pendingBytes = 0
+    private var _sendBudgetBytes = 400_000
+
+    /// Max queued bytes before droppable (P) frames are discarded; scaled to the bitrate by the engine.
+    var sendBudgetBytes: Int {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _sendBudgetBytes }
+        set { stateLock.lock(); _sendBudgetBytes = max(100_000, newValue); stateLock.unlock() }
+    }
 
     var isConnected: Bool { stateLock.lock(); defer { stateLock.unlock() }; return connection != nil }
 
@@ -26,15 +29,17 @@ final class TransportServer {
     private var monitor: NWPathMonitor?
     private var started = false
 
-    /// Two listeners: a plain one on the fixed port (works over the USB tunnel with no network at all, and
-    /// lets the PC find the phone by scanning Wi-Fi), and a Bonjour-advertised one for automatic Wi-Fi discovery.
     func start() {
-        started = true
-        startListeners()
-        let m = NWPathMonitor()
-        m.pathUpdateHandler = { [weak self] _ in self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.ensureListeners() } }
-        m.start(queue: queue)
-        monitor = m
+        queue.async {
+            self.started = true
+            self.startListeners()
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { [weak self] _ in
+                self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.ensureListeners() }
+            }
+            m.start(queue: self.queue)
+            self.monitor = m
+        }
     }
 
     private func tcpParams() -> NWParameters {
@@ -76,12 +81,18 @@ final class TransportServer {
     }
 
     func stop() {
-        stateLock.lock(); let c = connection; connection = nil; stateLock.unlock()
+        stateLock.lock()
+        let c = connection
+        connection = nil
+        pendingBytes = 0
+        stateLock.unlock()
         c?.cancel()
-        started = false
-        monitor?.cancel(); monitor = nil
-        plainListener?.cancel(); plainListener = nil
-        bonjourListener?.cancel(); bonjourListener = nil
+        queue.async {
+            self.started = false
+            self.monitor?.cancel(); self.monitor = nil
+            self.plainListener?.cancel(); self.plainListener = nil
+            self.bonjourListener?.cancel(); self.bonjourListener = nil
+        }
     }
 
     private func accept(_ c: NWConnection) {
@@ -108,7 +119,7 @@ final class TransportServer {
     private func drop(_ c: NWConnection) {
         stateLock.lock()
         let isCurrent = connection === c
-        if isCurrent { connection = nil }
+        if isCurrent { connection = nil; pendingBytes = 0 }
         stateLock.unlock()
         guard isCurrent else { return }
         c.cancel()
@@ -141,18 +152,21 @@ final class TransportServer {
         }
     }
 
-    /// Returns false if the packet was dropped (no connection or send queue too deep).
     @discardableResult
     func send(_ packet: Data, droppable: Bool) -> Bool {
         stateLock.lock()
         guard let c = connection else { stateLock.unlock(); return false }
-        if droppable && pendingBytes > sendBudgetBytes { stateLock.unlock(); return false }
+        if droppable && pendingBytes > _sendBudgetBytes { stateLock.unlock(); return false }
         pendingBytes += packet.count
         stateLock.unlock()
         let n = packet.count
-        c.send(content: packet, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            self.stateLock.lock(); self.pendingBytes -= n; self.stateLock.unlock()
+        c.send(content: packet, completion: .contentProcessed { [weak self, weak c] _ in
+            guard let self, let c else { return }
+            self.stateLock.lock()
+            if self.connection === c {
+                self.pendingBytes = max(0, self.pendingBytes - n)
+            }
+            self.stateLock.unlock()
         })
         return true
     }
@@ -169,7 +183,10 @@ final class TransportServer {
             guard name.hasPrefix("en") else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                result.append(String(cString: host))
+                let ip = String(cString: host)
+                if !ip.hasPrefix("169.254.") && !result.contains(ip) {
+                    result.append(ip)
+                }
             }
         }
         return result

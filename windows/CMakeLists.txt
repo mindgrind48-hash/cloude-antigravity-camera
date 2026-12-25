@@ -5,6 +5,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Static CRT: the DLL is loaded by the Windows Frame Server, so avoid VC++ redist dependencies.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 
 add_library(cloudecam_vcam SHARED vcam/vcam_source.cpp vcam/vcam.def)

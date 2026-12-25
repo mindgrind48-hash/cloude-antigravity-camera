@@ -11,6 +11,7 @@
 inline std::string ScanLanForPhone(uint16_t port) {
     ULONG sz = 0;
     GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &sz);
+    if (sz == 0) return "";
     std::vector<uint8_t> buf(sz);
     auto* addrs = (IP_ADAPTER_ADDRESSES*)buf.data();
     if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addrs, &sz) != NO_ERROR)
@@ -19,6 +20,7 @@ inline std::string ScanLanForPhone(uint16_t port) {
     for (auto* a = addrs; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
         for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
             auto* sin = (sockaddr_in*)u->Address.lpSockaddr;
             uint32_t ip = ntohl(sin->sin_addr.S_un.S_addr);
             if ((ip >> 24) == 169 || (ip >> 24) == 127) continue;

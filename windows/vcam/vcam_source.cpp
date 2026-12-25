@@ -106,7 +106,8 @@ public:
     void Stop() {
         if (!running_.exchange(false)) return;
         stop_ = true;
-        if (sock_ != INVALID_SOCKET) closesocket(sock_);
+        SOCKET s = sock_.exchange(INVALID_SOCKET);
+        if (s != INVALID_SOCKET) { shutdown(s, SD_BOTH); closesocket(s); }
         if (rx_.joinable()) rx_.join();
         if (pump_.joinable()) pump_.join();
         timeEndPeriod(1);
@@ -136,11 +137,11 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(400));
                 continue;
             }
-            sock_ = s;
+            sock_.store(s);
             for (;;) {
                 VcamFrameHeader h;
                 if (!RecvAll(s, &h, sizeof(h)) || h.magic != kVcamMagic ||
-                    h.width < 2 || h.height < 2 || h.width > 7680 || h.height > 4320 ||
+                    h.width < 2 || h.height < 2 || h.width > 7680 || h.height > 7680 ||
                     (h.width & 1) || (h.height & 1)) break;
                 buf.resize((size_t)h.width * h.height * 3 / 2);
                 if (!RecvAll(s, buf.data(), (int)buf.size())) break;
@@ -150,8 +151,8 @@ private:
                 haveFrame_ = true;
                 lastRx_ = std::chrono::steady_clock::now();
             }
-            sock_ = INVALID_SOCKET;
-            closesocket(s);
+            SOCKET old = sock_.exchange(INVALID_SOCKET);
+            if (old != INVALID_SOCKET) closesocket(old);
         }
         WSACleanup();
     }
@@ -191,9 +192,9 @@ private:
                 if (tokens_.empty()) continue;
                 token = tokens_.front();
                 tokens_.pop_front();
-                MFCreateMemoryBuffer(bytes, &mb);
+                if (FAILED(MFCreateMemoryBuffer(bytes, &mb))) { if (token) token->Release(); continue; }
                 BYTE* dst = nullptr;
-                mb->Lock(&dst, nullptr, nullptr);
+                if (FAILED(mb->Lock(&dst, nullptr, nullptr)) || !dst) { if (token) token->Release(); continue; }
                 bool fresh = haveFrame_ &&
                     std::chrono::steady_clock::now() - lastRx_ < std::chrono::seconds(2);
                 if (fresh) Nv12FitScale(latest_.data(), srcW_, srcH_, dst, tw, th);

@@ -25,7 +25,8 @@ public:
     void Stop() {
         if (!running_.exchange(false)) return;
         cv_.notify_all();
-        if (listen_ != INVALID_SOCKET) closesocket(listen_);
+        SOCKET ls = listen_.exchange(INVALID_SOCKET);
+        if (ls != INVALID_SOCKET) closesocket(ls);
         if (thread_.joinable()) thread_.join();
     }
 
@@ -85,9 +86,14 @@ public:
     uint64_t Sent() const { return sent_; }
 
 private:
-    void BuildPreview(const Frame& f) {   // 640 wide, same aspect as the video, BGRA, nearest sampling
-        const int pw = 640;
-        int ph = (int)((uint64_t)pw * f.h / f.w) & ~1;
+    void BuildPreview(const Frame& f) {   // max 640px wide/tall, aspect preserved, BGRA, nearest sampling
+        int pw = 640, ph = 640;
+        if (f.w >= f.h) {
+            ph = (int)((uint64_t)pw * f.h / f.w) & ~1;
+        } else {
+            pw = (int)((uint64_t)ph * f.w / f.h) & ~1;
+        }
+        if (pw < 2) pw = 2;
         if (ph < 2) ph = 2;
         std::vector<uint32_t> out((size_t)pw * ph);
         const uint8_t* Y = f.data.get();
@@ -111,17 +117,19 @@ private:
     }
 
     void Run() {
-        listen_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ls == INVALID_SOCKET) return;
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_port = htons(kVcamPort);
         inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
         BOOL reuse = TRUE;
-        setsockopt(listen_, SOL_SOCKET, SO_REUSEADDR, (char*)&reuse, sizeof(reuse));
-        if (bind(listen_, (sockaddr*)&a, sizeof(a)) != 0 || listen(listen_, 1) != 0) return;
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (char*)&reuse, sizeof(reuse));
+        if (bind(ls, (sockaddr*)&a, sizeof(a)) != 0 || listen(ls, 1) != 0) { closesocket(ls); return; }
+        listen_.store(ls);
 
         while (running_) {
-            SOCKET c = accept(listen_, nullptr, nullptr);
+            SOCKET c = accept(ls, nullptr, nullptr);
             if (c == INVALID_SOCKET) break;
             int nodelay = 1;
             setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (char*)&nodelay, sizeof(nodelay));
@@ -160,7 +168,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
-    SOCKET listen_ = INVALID_SOCKET;
+    std::atomic<SOCKET> listen_{INVALID_SOCKET};
     std::thread thread_;
     std::mutex m_;
     std::condition_variable cv_;
