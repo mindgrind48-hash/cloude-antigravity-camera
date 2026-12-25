@@ -20,18 +20,23 @@ final class VideoEncoder {
     private var configured10Bit = false
     private var configuredProfile: ColorProfile = .srgb
     private var mismatchReported = false
+    private var sessionGen: UInt64 = 0
+    private var inflight = 0
+    private let maxInflight = 3 // Prevents Jetsam OOM crashes when 4K60 backs up!
 
     @discardableResult
     func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int,
                    colorProfile: ColorProfile = .srgb, captureIs10Bit: Bool = false,
-                   lowestLatency: Bool = false) -> Bool {
+                   lowestLatency: Bool = false, forceRec709Signaling: Bool = false) -> Bool {
         invalidate()
         guard width >= 2, height >= 2, (width & 1) == 0, (height & 1) == 0 else { return false }
 
-        let use10Bit = CaptureCapabilityRules.resolveEncoder10Bit(
-            codec: codec, colorProfile: colorProfile,
-            lowestLatency: lowestLatency, captureIs10Bit: captureIs10Bit
-        )
+        let use10Bit = forceRec709Signaling
+            ? false
+            : CaptureCapabilityRules.resolveEncoder10Bit(
+                codec: codec, colorProfile: colorProfile,
+                lowestLatency: lowestLatency, captureIs10Bit: captureIs10Bit
+            )
         var s: VTCompressionSession?
         let pixelRate = Double(width) * Double(height) * Double(fps)
         var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
@@ -74,26 +79,28 @@ final class VideoEncoder {
             [NSNumber(value: max(500_000, bitrate * 3 / 2 / 8)), NSNumber(value: 1)] as CFArray)
 
         // Accurate color signaling per profile:
-        // - .srgb / .hdr: let sRGB/Rec.709 (or P3) tags match standard SDR/Video HDR.
-        // - .hlg: explicit ITU-R BT.2020 + BT.2100 HLG transfer.
-        // - .log: BT.2020 primaries/matrix; leave transfer function to buffer attachments (Apple Log).
-        // - .log2: do NOT override primaries/matrix with BT.2020 — Apple Log 2 uses Apple Wide Gamut,
-        //          so let VideoToolbox inherit the camera CVPixelBuffer's exact attachments!
-        switch colorProfile {
-        case .hlg:
-            set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
-            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
-            set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
-        case .log:
-            set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
-            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
-        case .log2:
-            // Intentionally inherit native Apple Log 2 / Apple Wide Gamut attachments from CVPixelBuffer
-            break
-        case .srgb, .hdr:
+        // If forceRec709Signaling is true (phone tone-mapped HDR/Log -> Rec.709), always signal Rec.709!
+        if forceRec709Signaling {
             set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
             set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
             set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        } else {
+            switch colorProfile {
+            case .hlg:
+                set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
+                set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
+                set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+            case .log:
+                set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
+                set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
+            case .log2:
+                // Intentionally inherit native Apple Log 2 / Apple Wide Gamut attachments from CVPixelBuffer
+                break
+            case .srgb, .hdr:
+                set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+                set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
+                set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+            }
         }
 
         VTCompressionSessionPrepareToEncodeFrames(s)
@@ -107,6 +114,8 @@ final class VideoEncoder {
         self.configuredProfile = colorProfile
         self.wantKeyFrame = true
         self.mismatchReported = false
+        self.sessionGen &+= 1
+        self.inflight = 0
         lock.unlock()
         return true
     }
@@ -121,6 +130,8 @@ final class VideoEncoder {
         configuredH = 0
         configured10Bit = false
         mismatchReported = false
+        sessionGen &+= 1
+        inflight = 0
         lock.unlock()
         if let s {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
@@ -145,19 +156,24 @@ final class VideoEncoder {
 
         lock.lock()
         let s = session
+        let gen = sessionGen
         let dimMatch = (pw == configuredW && ph == configuredH)
         let force = wantKeyFrame
         let isHEVC = (codec == .hevc)
         let needNotifyMismatch = (s != nil && !dimMatch && !mismatchReported)
+        let canAccept = (s != nil && dimMatch && (inflight < maxInflight || force))
         if needNotifyMismatch { mismatchReported = true }
-        if s != nil && dimMatch { wantKeyFrame = false }
+        if canAccept {
+            inflight += 1
+            wantKeyFrame = false
+        }
         lock.unlock()
 
         if needNotifyMismatch {
             onFormatMismatch?(pw, ph, pb10)
             return
         }
-        guard let s, dimMatch else { return }
+        guard let s, canAccept else { return }
 
         let props: CFDictionary? = force
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
@@ -166,10 +182,20 @@ final class VideoEncoder {
             s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
             duration: .invalid, frameProperties: props, infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
+            if let self {
+                self.lock.lock()
+                if self.sessionGen == gen && self.inflight > 0 { self.inflight -= 1 }
+                self.lock.unlock()
+            }
             guard status == noErr, let sampleBuffer else { return }
             self?.handle(sampleBuffer, isHEVC: isHEVC)
         }
-        if st != noErr { requestKeyFrame() }
+        if st != noErr {
+            lock.lock()
+            if sessionGen == gen && inflight > 0 { inflight -= 1 }
+            lock.unlock()
+            requestKeyFrame()
+        }
     }
 
     private func parameterSets(_ fmt: CMFormatDescription, isHEVC: Bool) -> [Data] {

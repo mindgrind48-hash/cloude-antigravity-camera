@@ -40,11 +40,17 @@ final class StreamEngine: ObservableObject {
             sendState()
         }
     }
-    @Published var toneMapLog = true {
-        didSet { effects.update { $0.toneMapLog = self.toneMapLog && self.colorProfile.isLog } }
+    @Published var toneMapLog = false {
+        didSet {
+            guard toneMapLog != oldValue, !suppress else { return }
+            updateEffectsColorFlags()
+            reconfigureEncoder()
+            sendState()
+        }
     }
     @Published var availableProfiles: [ColorProfile] = [.srgb]
     @Published var colorProfileNotes: [String: String] = [:]
+    @Published var colorDebug = ""
     @Published var cinematicSupported = true
     @Published var lastConfigError = ""
 
@@ -127,6 +133,8 @@ final class StreamEngine: ObservableObject {
     @Published var retouchUnderEye = 0.25 { didSet { effects.update { $0.retouchUnderEye = self.retouchUnderEye } } }
     @Published var retouchEyeClarity = 0.35 { didSet { effects.update { $0.retouchEyeClarity = self.retouchEyeClarity } } }
     @Published var retouchTeeth = 0.25 { didSet { effects.update { $0.retouchTeeth = self.retouchTeeth } } }
+    @Published var retouchGlow = 0.0 { didSet { effects.update { $0.retouchGlow = self.retouchGlow } } }
+    @Published var retouchWarmth = 0.0 { didSet { effects.update { $0.retouchWarmth = self.retouchWarmth } } }
 
     // Blackmagic monitoring HUD guides (phone overlay only)
     @Published var showGrid = false
@@ -369,7 +377,8 @@ final class StreamEngine: ObservableObject {
             $0.lowestLatency = self.lowestLatency
             // Capture/encoder 10-bit depth is independent of rawPassthrough!
             $0.output10Bit = self.active10Bit || (!self.lowestLatency && self.confirmedColor.is10Bit)
-            $0.toneMapLog = self.toneMapLog && self.confirmedColor.isLog
+            $0.activeProfile = self.confirmedColor
+            $0.toneMapToRec709 = self.toneMapLog && CaptureCapabilityRules.needsRec709Conversion(self.confirmedColor)
         }
     }
 
@@ -380,6 +389,7 @@ final class StreamEngine: ObservableObject {
         )
         availableProfiles = caps.profiles
         colorProfileNotes = caps.notes
+        colorDebug = camera.colorSpaceDebugSummary(lens: lens, cinematic: cinematic)
         cinematicSupported = camera.cinematicSupported(for: lens)
     }
 
@@ -503,7 +513,8 @@ final class StreamEngine: ObservableObject {
             suppress = true; codec = .hevc; suppress = false
             status = "Switched to HEVC (required for >4096px or 10-bit Log/HLG)"
         }
-        let use10 = CaptureCapabilityRules.resolveEncoder10Bit(
+        let forceRec709 = toneMapLog && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)
+        let use10 = forceRec709 ? false : CaptureCapabilityRules.resolveEncoder10Bit(
             codec: codec, colorProfile: confirmedColor,
             lowestLatency: lowestLatency, captureIs10Bit: active10Bit
         )
@@ -515,7 +526,7 @@ final class StreamEngine: ObservableObject {
             codec: codec, width: sw, height: sh, fps: fps,
             bitrate: Int(effectiveBitrateMbps * 1_000_000),
             colorProfile: confirmedColor, captureIs10Bit: active10Bit,
-            lowestLatency: lowestLatency
+            lowestLatency: lowestLatency, forceRec709Signaling: forceRec709
         )
         server.sendBudgetBytes = lowestLatency
             ? max(200_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.2))
@@ -593,7 +604,7 @@ final class StreamEngine: ObservableObject {
         lockExposure = false; lockFocus = false; torchPct = 0
         background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; vignette = 0; lutIntensity = 1
         retouchEnabled = false; retouchSmooth = 0.45; retouchTexture = 0.65; retouchShine = 0.35
-        retouchUnderEye = 0.25; retouchEyeClarity = 0.35; retouchTeeth = 0.25
+        retouchUnderEye = 0.25; retouchEyeClarity = 0.35; retouchTeeth = 0.25; retouchGlow = 0.0; retouchWarmth = 0.0
         stabilization = 0; lowLightBoost = true; centerStage = false
         orientation = 0; crop = 0; mirrored = false; dimScreen = false
         audioMuted = false; audioGain = 1.0; audioHPF = false; audioVoiceIso = false
@@ -685,6 +696,8 @@ final class StreamEngine: ObservableObject {
         case "retouchUnderEye": if let n { retouchUnderEye = max(0, min(1, n)) }
         case "retouchEye": if let n { retouchEyeClarity = max(0, min(1, n)) }
         case "retouchTeeth": if let n { retouchTeeth = max(0, min(1, n)) }
+        case "retouchGlow": if let n { retouchGlow = max(0, min(1, n)) }
+        case "retouchWarmth": if let n { retouchWarmth = max(-1, min(1, n)) }
         case "audioEnabled": audioEnabled = b
         case "audioMuted": audioMuted = b
         case "audioGain": if let n { audioGain = max(0, min(4, n)) }
@@ -710,6 +723,7 @@ final class StreamEngine: ObservableObject {
             "colorProfile": confirmedColor.rawValue,
             "colorProfiles": availableProfiles.map(\.rawValue),
             "colorProfileNotes": colorProfileNotes,
+            "colorDebug": colorDebug,
             "colorActive": camera.activeColorName,
             "standardHDR": standardHDRActive,
             "standardHDRSupported": availableProfiles.contains(.hdr),
@@ -739,6 +753,7 @@ final class StreamEngine: ObservableObject {
             "retouch": retouchEnabled, "retouchSmooth": retouchSmooth, "retouchTexture": retouchTexture,
             "retouchShine": retouchShine, "retouchUnderEye": retouchUnderEye,
             "retouchEye": retouchEyeClarity, "retouchTeeth": retouchTeeth,
+            "retouchGlow": retouchGlow, "retouchWarmth": retouchWarmth,
             "audioEnabled": audioEnabled, "audioMuted": audioMuted, "audioGain": audioGain,
             "audioHPF": audioHPF, "audioVoiceIso": audioVoiceIso,
             "audioRate": Int(audioSampleRate), "audioChMode": audioChannelMode,

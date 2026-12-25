@@ -60,6 +60,22 @@ struct CapabilityTests {
               "Exact format-level profile availability")
         check(caps.notes["log2"] != nil, "Missing log2 includes explicit reason")
 
+        // Lens-level Apple Log exposure (when 1080p lacks Log, 4K has Log -> still shown with auto-switch note)
+        let autoLogCaps = CaptureCapabilityRules.compatibleProfiles(
+            hasSRGB: true, hasVideoHDR: true, hasHLG: true, hasAppleLog: false, hasAppleLog2: false,
+            lensHasLog: true, lensHasLog2: true, lensHasHLG: true, lensHasVideoHDR: true,
+            lowestLatency: false, contextLabel: "Main 1080p@30"
+        )
+        check(autoLogCaps.profiles.contains(.log) && autoLogCaps.profiles.contains(.log2),
+              "Apple Log / Log 2 stay visible when lens supports them on another mode")
+        check(autoLogCaps.notes["log"]?.contains("Auto-switches") == true, "Auto-switch note present")
+        check(CaptureCapabilityRules.needsRec709Conversion(.hdr)
+              && CaptureCapabilityRules.needsRec709Conversion(.hlg)
+              && CaptureCapabilityRules.needsRec709Conversion(.log)
+              && CaptureCapabilityRules.needsRec709Conversion(.log2)
+              && !CaptureCapabilityRules.needsRec709Conversion(.srgb),
+              "needsRec709Conversion covers HDR, HLG, Log, Log 2")
+
         let seq: [ColorProfile] = [.srgb, .hdr, .srgb, .log, .log2, .srgb, .hlg, .hdr, .log, .srgb]
         for round in 0..<4 {
             for target in seq {

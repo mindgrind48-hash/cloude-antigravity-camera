@@ -18,9 +18,11 @@ final class AudioEngine {
     var onDevicesChanged: (() -> Void)?
 
     private let engine = AVAudioEngine()
+    private let audioQueue = DispatchQueue(label: "cloudecam.audio.cfg")
     private let lock = NSLock()
     private var started = false
     private var tapInstalled = false
+    private var observerInstalled = false
     private var hpStateL: Float = 0, hpPrevL: Float = 0
     private var hpStateR: Float = 0, hpPrevR: Float = 0
     private var startTime: UInt64 = 0
@@ -121,34 +123,48 @@ final class AudioEngine {
     }
 
     func start() {
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(routeChanged),
-            name: AVAudioSession.routeChangeNotification, object: nil
-        )
-        configureAndStart()
+        audioQueue.async {
+            if !self.observerInstalled {
+                self.observerInstalled = true
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(self.routeChanged),
+                    name: AVAudioSession.routeChangeNotification, object: nil
+                )
+            }
+            self.configureAndStartLocked()
+        }
     }
 
     func stop() {
-        NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+        audioQueue.async {
+            if self.observerInstalled {
+                NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
+                self.observerInstalled = false
+            }
+            if self.tapInstalled {
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.tapInstalled = false
+            }
+            self.engine.stop()
+            self.started = false
         }
-        engine.stop()
-        started = false
     }
 
     func applySettings() {
-        configureAndStart()
-    }
-
-    @objc private func routeChanged() {
-        DispatchQueue.main.async { [weak self] in
-            self?.onDevicesChanged?()
+        audioQueue.async {
+            self.configureAndStartLocked()
         }
     }
 
-    private func configureAndStart() {
+    @objc private func routeChanged() {
+        audioQueue.async { [weak self] in
+            guard let self, self.enabled else { return }
+            self.configureAndStartLocked()
+            DispatchQueue.main.async { [weak self] in self?.onDevicesChanged?() }
+        }
+    }
+
+    private func configureAndStartLocked() {
         let s = AVAudioSession.sharedInstance()
         do {
             let mode: AVAudioSession.Mode = voiceIsolation ? .voiceChat : .measurement
@@ -195,6 +211,7 @@ final class AudioEngine {
             tapInstalled = false
         }
         engine.stop()
+        engine.reset()
 
         guard enabled else { started = false; return }
 
@@ -204,7 +221,9 @@ final class AudioEngine {
 
         startTime = DispatchTime.now().uptimeNanoseconds
         let frames: AVAudioFrameCount = 512 // ~10.6 ms at 48 kHz
-        input.installTap(onBus: 0, bufferSize: frames, format: hwFmt) { [weak self] buffer, _ in
+        // Passing format: nil lets AVAudioEngine match the live hardware bus format safely,
+        // preventing NSException crashes during USB/Bluetooth mic route changes!
+        input.installTap(onBus: 0, bufferSize: frames, format: nil) { [weak self] buffer, _ in
             self?.process(buffer)
         }
         tapInstalled = true

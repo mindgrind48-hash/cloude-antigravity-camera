@@ -272,7 +272,9 @@ struct ContentView: View {
                 }
             }
             HStack {
-                Toggle("Low light", isOn: $e.lowLightBoost)
+                infoToggle("Low-light boost", $e.lowLightBoost,
+                           "Brightens dim rooms cleanly at 24–30 fps by extending exposure automatically when light drops.",
+                           "Automatically pauses above 30 fps (60/120 fps shutters are too short); can add mild motion blur in very dark rooms. Currently: \(e.camera.lowLightActive ? "ACTIVE" : (e.fps > 30 ? "Standby (>30 fps)" : "Standby (bright / unsupported)")).")
                 Toggle("Center Stage", isOn: $e.centerStage)
             }.font(.caption)
             slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
@@ -301,15 +303,17 @@ struct ContentView: View {
                 Picker("Color Profile", selection: $e.colorProfile) {
                     ForEach(e.availableProfiles) { Text($0.label).tag($0) }
                 }.pickerStyle(.menu)
-                infoBtn("Color Profiles & Bit Depth",
-                        "Standard HDR enables non-Log Video HDR (EDR) where supported. HLG BT.2020 & Apple Log / Log 2 stream genuine 10-bit HEVC Main10 for HDR playback or Resolve/Premiere grading.",
-                        "Plain HLG live streams are NOT labeled Dolby Vision 8.4 (VideoToolbox lacks live DV RPU metadata). Un-graded Log looks flat until tone-mapped or LUT'd. Windows virtual camera outputs 8-bit NV12.")
+                infoBtn("Color Profiles & Hardware Check",
+                        "Standard HDR enables non-Log Video HDR (EDR). HLG BT.2020 & Apple Log / Log 2 stream genuine 10-bit HEVC Main10. Selecting Apple Log auto-switches to a compatible lens format (e.g. 4K) if available.",
+                        "Plain HLG live streams are NOT labeled Dolby Vision 8.4 (no live RPU metadata). Un-graded Log looks flat unless Rec.709 conversion or a LUT is enabled.\n\nDetected: \(e.colorDebug)")
             }
             infoToggle("Raw Passthrough (grade elsewhere)", $e.rawPassthrough,
                        "Untouched 10-bit stream with zero phone-side grading/effects loss.",
-                       "Bypasses LUTs, retouch, and background blur. Note: 10-bit HEVC Main10 stays active for Log/HLG even with Raw Passthrough OFF.")
-            if e.colorProfile.isLog {
-                Toggle("Native Log -> Rec.709 preview curve", isOn: $e.toneMapLog).font(.caption)
+                       "Bypasses LUTs, retouch, Rec.709 conversion, and background blur. Note: 10-bit HEVC Main10 stays active for Log/HLG even with Raw Passthrough OFF.")
+            if e.colorProfile != .srgb {
+                infoToggle("Convert HDR / Log -> Rec.709 Output", $e.toneMapLog,
+                           "Sends crisp Rec.709-converted video straight to PC, Zoom, OBS & macOS (no flat gray Log or washed-out HDR).",
+                           "Converts 10-bit HDR/Log to 8-bit Rec.709 on iPhone. Leave OFF when grading raw 10-bit on PC or DaVinci Resolve.")
             }
             if !e.lastConfigError.isEmpty {
                 Text(e.lastConfigError).font(.caption2).foregroundStyle(.orange).lineLimit(3)
@@ -339,6 +343,10 @@ struct ContentView: View {
                 slider("Under-eye lift \(Int(e.retouchUnderEye * 100))%", $e.retouchUnderEye, 0...1)
                 slider("Eye clarity \(Int(e.retouchEyeClarity * 100))%", $e.retouchEyeClarity, 0...1)
                 slider("Teeth brighten \(Int(e.retouchTeeth * 100))%", $e.retouchTeeth, 0...1)
+                slider("Soft-skin glow \(Int(e.retouchGlow * 100))%", $e.retouchGlow, 0...1)
+                slider("Natural skin warmth \(String(format: "%+.2f", e.retouchWarmth))", $e.retouchWarmth, -1...1)
+                Text("Async Vision + ¼-res GPU blur tuned for smooth 4K 60fps. Soft-skin glow & skin-protected warmth are software CoreImage styles inspired by Photographic Styles 3.")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             Divider()
             Picker("Background", selection: $e.background) {

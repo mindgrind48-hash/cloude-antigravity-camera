@@ -102,9 +102,13 @@ enum CaptureCapabilityRules {
         return Swift.max(minAp, Swift.min(requested, maxAp))
     }
 
-    /// Computes accurate available profiles & per-profile incompatibility reasons for the active format set.
+    /// Computes accurate available profiles & per-profile incompatibility reasons.
+    /// Reports a profile available if ANY format on the lens supports it (so Apple Log isn't hidden
+    /// just because the current resolution/FPS defaulted to 1080p SDR) and notes when a mode switch is required.
     static func compatibleProfiles(hasSRGB: Bool, hasVideoHDR: Bool, hasHLG: Bool,
                                    hasAppleLog: Bool, hasAppleLog2: Bool,
+                                   lensHasLog: Bool = false, lensHasLog2: Bool = false,
+                                   lensHasHLG: Bool = false, lensHasVideoHDR: Bool = false,
                                    lowestLatency: Bool, contextLabel: String) -> (profiles: [ColorProfile], notes: [String: String]) {
         var list: [ColorProfile] = []
         var notes: [String: String] = [:]
@@ -120,32 +124,49 @@ enum CaptureCapabilityRules {
             return (list.isEmpty ? [.srgb] : list, notes)
         }
 
-        if hasVideoHDR {
+        if hasVideoHDR || lensHasVideoHDR {
             list.append(.hdr)
+            if !hasVideoHDR && lensHasVideoHDR {
+                notes[ColorProfile.hdr.rawValue] = "Auto-switches format to enable Standard Video HDR."
+            }
         } else {
             notes[ColorProfile.hdr.rawValue] = "Standard HDR (isVideoHDRSupported) isn't available on \(contextLabel)."
         }
 
-        if hasHLG {
+        if hasHLG || lensHasHLG {
             list.append(.hlg)
+            if !hasHLG && lensHasHLG {
+                notes[ColorProfile.hlg.rawValue] = "Auto-switches format to enable HLG BT.2020."
+            }
         } else {
             notes[ColorProfile.hlg.rawValue] = "HLG BT.2020 isn't supported on \(contextLabel)."
         }
 
-        if hasAppleLog {
+        if hasAppleLog || lensHasLog {
             list.append(.log)
+            if !hasAppleLog && lensHasLog {
+                notes[ColorProfile.log.rawValue] = "Auto-switches to compatible format (e.g. 4K/30–60) for Apple Log."
+            }
         } else {
             notes[ColorProfile.log.rawValue] = "Apple Log isn't supported on \(contextLabel)."
         }
 
-        if hasAppleLog2 {
+        if hasAppleLog2 || lensHasLog2 {
             list.append(.log2)
+            if !hasAppleLog2 && lensHasLog2 {
+                notes[ColorProfile.log2.rawValue] = "Auto-switches to compatible format (e.g. 4K/30–60) for Apple Log 2."
+            }
         } else {
             notes[ColorProfile.log2.rawValue] = "Apple Log 2 isn't supported on \(contextLabel)."
         }
 
         if list.isEmpty { list.append(.srgb) }
         return (list, notes)
+    }
+
+    /// True if profile is a Log or HDR mode that can be converted to Rec.709 for calls/SDR monitors.
+    static func needsRec709Conversion(_ cp: ColorProfile) -> Bool {
+        cp == .hdr || cp == .hlg || cp == .log || cp == .log2
     }
 
     /// Fallback rule: never silently stay on a profile the format cannot run.
