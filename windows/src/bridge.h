@@ -68,6 +68,51 @@ public:
         if (now - lastPreview_ >= std::chrono::milliseconds(33)) { lastPreview_ = now; BuildPreview(*f); }
     }
 
+    /// Converts a composed BGRA frame (overlays, privacy card, PC LUT, webcam fallback) into tightly packed NV12 and pushes it to virtual cameras.
+    void PushBGRA(const uint32_t* bgra, uint32_t w, uint32_t h, int64_t pts) {
+        if (!bgra || w < 2 || h < 2 || (w & 1) || (h & 1) || w > 7680 || h > 7680) return;
+        const size_t need = (size_t)w * h * 3 / 2;
+        std::shared_ptr<Frame> f;
+        for (auto& p : pool_) if (p.use_count() == 1 && p->cap >= need) { f = p; break; }
+        if (!f) {
+            f = std::make_shared<Frame>();
+            f->data.reset(new uint8_t[need]);
+            f->cap = need;
+            if (pool_.size() < 6) pool_.push_back(f);
+        }
+        f->size = need; f->w = w; f->h = h; f->pts = pts;
+        uint8_t* Y = f->data.get();
+        uint8_t* UV = Y + (size_t)w * h;
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint32_t* row = bgra + (size_t)y * w;
+            uint8_t* yRow = Y + (size_t)y * w;
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t p = row[x];
+                int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                int yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                yRow[x] = (uint8_t)(yv < 16 ? 16 : (yv > 235 ? 235 : yv));
+            }
+            if ((y & 1) == 0) {
+                uint8_t* uvRow = UV + (size_t)(y / 2) * w;
+                for (uint32_t x = 0; x < w; x += 2) {
+                    uint32_t p = row[x];
+                    int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                    int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                    int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                    uvRow[x] = (uint8_t)(u < 16 ? 16 : (u > 240 ? 240 : u));
+                    uvRow[x + 1] = (uint8_t)(v < 16 ? 16 : (v > 240 ? 240 : v));
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            latest_ = f;
+            pending_ = true;
+            frames_++;
+        }
+        cv_.notify_all();
+    }
+
     /// Latest decoded frame (shared, read-only). `seq` increments for every new frame.
     std::shared_ptr<Frame> Latest(uint64_t& seq) {
         std::lock_guard<std::mutex> lk(m_);

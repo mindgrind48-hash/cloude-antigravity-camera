@@ -2,7 +2,8 @@ import Foundation
 import VideoToolbox
 import CoreMedia
 
-/// Hardware H.264 / HEVC encoder producing Annex-B access units (parameter sets prepended on key frames).
+/// Hardware H.264 / HEVC (Main & Main10) encoder producing Annex-B access units.
+/// Supports true 10-bit HDR (HLG BT.2020), Dolby Vision 8.4 base, Apple Log, and Apple Log 2.
 final class VideoEncoder {
     var onFrame: ((Data, Bool, UInt64) -> Void)?
     var onError: ((String) -> Void)?
@@ -13,17 +14,20 @@ final class VideoEncoder {
     private var codec: VideoCodec = .hevc
     private var configuredW = 0
     private var configuredH = 0
+    private var configured10Bit = false
 
     @discardableResult
-    func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int) -> Bool {
+    func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int,
+                   colorProfile: ColorProfile = .srgb, rawPassthrough: Bool = false,
+                   lowestLatency: Bool = false) -> Bool {
         invalidate()
         guard width >= 2, height >= 2, (width & 1) == 0, (height & 1) == 0 else { return false }
+
+        let use10Bit = (codec == .hevc) && rawPassthrough && colorProfile.is10Bit && !lowestLatency
         var s: VTCompressionSession?
-        // Apple's low-latency rate control is capped at roughly 50 fps for 4K HEVC.
-        // Keep it up to 1080p120 / 4K30 pixel rates; above that use normal real-time encoding.
         let pixelRate = Double(width) * Double(height) * Double(fps)
         var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
-        if pixelRate <= 1920.0 * 1080.0 * 120.0 * 1.01 {
+        if lowestLatency || pixelRate <= 1920.0 * 1080.0 * 120.0 * 1.01 {
             spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true
         }
         let status = VTCompressionSessionCreate(
@@ -45,15 +49,34 @@ final class VideoEncoder {
         }
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
-        set(kVTCompressionPropertyKey_ProfileLevel,
-            codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
+        let profile: CFString
+        if codec == .hevc {
+            profile = use10Bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel
+        } else {
+            profile = kVTProfileLevel_H264_High_AutoLevel
+        }
+        set(kVTCompressionPropertyKey_ProfileLevel, profile)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: pixelRate > 3840.0 * 2160.0 * 60.0 * 1.01 ? 4 : 0))
+        let maxDelay = lowestLatency ? 0 : (pixelRate > 3840.0 * 2160.0 * 60.0 * 1.01 ? 4 : 0)
+        set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: maxDelay))
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
-        set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2))
+        set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: lowestLatency ? 1 : 2))
         set(kVTCompressionPropertyKey_DataRateLimits,
             [NSNumber(value: max(500_000, bitrate * 3 / 2 / 8)), NSNumber(value: 1)] as CFArray)
+
+        // Color metadata tags for HDR / Log streams
+        if use10Bit {
+            set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020)
+            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)
+            if colorProfile == .hlg || colorProfile == .dv {
+                set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+            }
+        } else {
+            set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+            set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
+            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        }
         VTCompressionSessionPrepareToEncodeFrames(s)
 
         lock.lock()
@@ -61,10 +84,13 @@ final class VideoEncoder {
         self.session = s
         self.configuredW = width
         self.configuredH = height
+        self.configured10Bit = use10Bit
         self.wantKeyFrame = true
         lock.unlock()
         return true
     }
+
+    var is10Bit: Bool { lock.lock(); defer { lock.unlock() }; return configured10Bit }
 
     func invalidate() {
         lock.lock()
@@ -72,6 +98,7 @@ final class VideoEncoder {
         session = nil
         configuredW = 0
         configuredH = 0
+        configured10Bit = false
         lock.unlock()
         if let s {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
@@ -93,7 +120,6 @@ final class VideoEncoder {
         let isHEVC = (codec == .hevc)
         if s != nil && match { wantKeyFrame = false }
         lock.unlock()
-        // Drop transitional frames whose size doesn't match the active encoder session yet.
         guard let s, match else { return }
 
         let props: CFDictionary? = force

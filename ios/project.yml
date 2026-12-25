@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "2"
 targets:
   CloudeCam:
     type: application
@@ -21,14 +21,17 @@ targets:
         CFBundleDisplayName: CloudeCam
         UILaunchScreen: {}
         UIRequiresFullScreen: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
           - UIInterfaceOrientationPortrait
-        NSCameraUsageDescription: CloudeCam streams your camera to your PC.
-        NSMicrophoneUsageDescription: CloudeCam can stream microphone audio to your PC.
-        NSLocalNetworkUsageDescription: CloudeCam streams video to your PC over your local network.
+        NSCameraUsageDescription: CloudeCam streams and records your camera to your PC.
+        NSMicrophoneUsageDescription: CloudeCam lets you pick any built-in or external microphone and stream audio to your PC.
+        NSLocalNetworkUsageDescription: CloudeCam streams video and audio to your PC over your local network.
         NSPhotoLibraryUsageDescription: Pick a background image for background replacement.
+        NSPhotoLibraryAddUsageDescription: Save local CloudeCam recordings and snapshots to your Photos library.
         NSBonjourServices:
           - _cloudecam._tcp
     settings:

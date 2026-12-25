@@ -1,417 +1,152 @@
-// CloudeCam for Windows: receives HEVC/H.264 from the iPhone (USB via usbmuxd, or Wi-Fi),
-// decodes it and feeds the Cloude Camera (Media Foundation virtual camera, Windows 11).
+// CloudeCam Studio for Windows — Camo Studio + Blackmagic Camera inspired D3D11 + Dear ImGui suite.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <windowsx.h>
-#include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
-#include <uxtheme.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 #include <windns.h>
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfvirtualcamera.h>
+#include <wrl/client.h>
+
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <deque>
+#include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-#include <mutex>
-#include <algorithm>
-#include <deque>
-#include <fstream>
-#include <ctime>
-#include <chrono>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "imgui.h"
+#include "imgui_impl_win32.h"
+#include "imgui_impl_dx11.h"
+
 #include "common.h"
+#include "json_mini.h"
+#include "info_tips.h"
 #include "usbmux.h"
 #include "decoder.h"
 #include "bridge.h"
 #include "lan_scan.h"
 #include "softcam_out.h"
-#include "controls.h"
+#include "audio_engine.h"
+#include "overlays.h"
+#include "scopes.h"
+#include "recorder.h"
+#include "webcam_fallback.h"
+
+using Microsoft::WRL::ComPtr;
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace {
 
-// ---- Unified pure-dark palette (only fonts, checkmarks, chevron & active slider/thumb are white) ----
-constexpr COLORREF kBg        = RGB(16, 16, 20);
-constexpr COLORREF kPanel     = RGB(24, 24, 30);
-constexpr COLORREF kEditBg    = RGB(20, 20, 26);
-constexpr COLORREF kCtrl      = RGB(36, 36, 44);
-constexpr COLORREF kCtrlHover = RGB(48, 48, 60);
-constexpr COLORREF kCtrlPress = RGB(28, 28, 36);
-constexpr COLORREF kPopup     = RGB(28, 28, 36);
-constexpr COLORREF kSel       = RGB(54, 54, 68);
-constexpr COLORREF kBorder    = RGB(64, 64, 78);
-constexpr COLORREF kTrack     = RGB(56, 56, 68);
-constexpr COLORREF kText      = RGB(242, 242, 246);
-constexpr COLORREF kTextDim   = RGB(112, 112, 126);
-constexpr COLORREF kHeading   = RGB(180, 198, 224);
+// ---- D3D11 state ----
+ComPtr<ID3D11Device> g_d3d;
+ComPtr<ID3D11DeviceContext> g_ctx;
+ComPtr<IDXGISwapChain> g_swap;
+ComPtr<ID3D11RenderTargetView> g_rtv;
+ComPtr<ID3D11Texture2D> g_pvTex;
+ComPtr<ID3D11ShaderResourceView> g_pvSrv;
+int g_pvTexW = 0, g_pvTexH = 0;
 
-HWND g_hwnd, g_ipEdit, g_status, g_logEdit;
-std::deque<std::wstring> g_log;
+// ---- App services ----
+HWND g_hwnd = nullptr;
 std::atomic<bool> g_run{true};
+std::atomic<SOCKET> g_sock{INVALID_SOCKET};
+std::atomic<bool> g_linked{false};
 std::atomic<bool> g_wifiRequested{false};
-std::mutex g_mutex;
-std::string g_wifiHost;
-std::wstring g_statusText = L"Starting...";
+std::mutex g_mutex, g_sendMutex;
+std::string g_wifiHost, g_foundHost, g_stateJson;
+uint16_t g_foundPort = 0;
+std::wstring g_statusText = L"Searching for iPhone...";
+std::deque<std::string> g_log;
+char g_ipBuf[128] = "";
+char g_rtmpUrl[256] = "";
+char g_rtmpKey[256] = "";
+std::string g_recordDir;
+
 VcamBridge g_bridge;
 SoftcamOut g_softcam;
+PcAudioEngine g_audio;
+StudioRecorder g_rec;
+WebcamSource g_webcam;
+SceneState g_scene;
+ScopeSettings g_scopes;
+ScopeData g_scopeData;
 ComPtr<IMFVirtualCamera> g_vcam;
+std::vector<PresetEntry> g_presets;
+char g_presetName[64] = "My Studio Preset";
+bool g_useWebcamFallback = false;
+int g_dragOverlayIdx = -1;
+bool g_draggingPip = false;
+ImVec2 g_dragOffset{0, 0};
 
-constexpr int ID_CONNECT = 101;
-constexpr UINT WM_STATUS = WM_APP + 1;
-constexpr UINT WM_STATE = WM_APP + 2;
-constexpr UINT WM_LINK = WM_APP + 3;
-RECT g_pv{};
-double g_sc = 1.0;
-HWND g_panel, g_title, g_ipLabel, g_ipBtn;
-HFONT g_font, g_fontBold, g_fontTitle, g_fontMono;
-HBRUSH g_bgBrush, g_panelBrush, g_editBrush, g_ctrlBrush, g_popupBrush, g_borderBrush, g_trackBrush;
-inline int S(int v) { return (int)(v * g_sc + 0.5); }
-int g_panelContentH = 0, g_panelScroll = 0;
-HWND g_phoneStatus;
-std::string g_stateJson;
-std::atomic<SOCKET> g_sock{INVALID_SOCKET};
-std::mutex g_sendMutex;
-std::atomic<int> g_angle{0};
-std::atomic<bool> g_mirror{false};
-HWND g_stats;
+// Telemetry
 std::atomic<uint64_t> g_rxPackets{0}, g_rxBytes{0}, g_decoded{0}, g_decodeN{0}, g_decodeUs{0};
-
-// ---- Undocumented UxTheme dark mode helpers (needed so scrollbars & popup frames go dark) ----
-using AllowDarkModeForWindowFn = bool (WINAPI*)(HWND, bool);
-using SetPreferredAppModeFn = int (WINAPI*)(int);
-using FlushMenuThemesFn = void (WINAPI*)();
-using RefreshImmersiveColorPolicyStateFn = void (WINAPI*)();
-AllowDarkModeForWindowFn g_allowDark = nullptr;
-
-void InitAppDarkMode() {
-    HMODULE h = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!h) return;
-    if (auto fn = (SetPreferredAppModeFn)GetProcAddress(h, MAKEINTRESOURCEA(135))) fn(2); // ForceDark
-    if (auto fn = (RefreshImmersiveColorPolicyStateFn)GetProcAddress(h, MAKEINTRESOURCEA(104))) fn();
-    if (auto fn = (FlushMenuThemesFn)GetProcAddress(h, MAKEINTRESOURCEA(136))) fn();
-    g_allowDark = (AllowDarkModeForWindowFn)GetProcAddress(h, MAKEINTRESOURCEA(133));
-}
-
-void ApplyDarkThemeWindow(HWND h, const wchar_t* theme = L"DarkMode_Explorer") {
-    if (!h) return;
-    if (g_allowDark) g_allowDark(h, true);
-    SetWindowTheme(h, theme, nullptr);
-}
-
-// ---- Custom owner-draw / subclass rendering helpers ----
-void FillBorderedRect(HDC dc, const RECT& r, HBRUSH fill, COLORREF border) {
-    FillRect(dc, &r, fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ oldP = SelectObject(dc, pen);
-    HGDIOBJ oldB = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, oldB);
-    SelectObject(dc, oldP);
-    DeleteObject(pen);
-}
-
-LRESULT CALLBACK ButtonHoverSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
-    bool hovered = (ref != 0);
-    if (m == WM_MOUSEMOVE && !hovered) {
-        SetWindowSubclass(h, ButtonHoverSubProc, 1, 1);
-        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
-        TrackMouseEvent(&tme);
-        InvalidateRect(h, nullptr, FALSE);
-    } else if (m == WM_MOUSELEAVE) {
-        SetWindowSubclass(h, ButtonHoverSubProc, 1, 0);
-        InvalidateRect(h, nullptr, FALSE);
-    } else if (m == WM_ERASEBKGND) {
-        return 1;
-    } else if (m == WM_NCDESTROY) {
-        RemoveWindowSubclass(h, ButtonHoverSubProc, 1);
-    }
-    return DefSubclassProc(h, m, w, l);
-}
-
-void DrawDarkButton(const DRAWITEMSTRUCT* dis) {
-    HDC dc = dis->hDC;
-    RECT rc = dis->rcItem;
-    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-    DWORD_PTR ref = 0;
-    GetWindowSubclass(dis->hwndItem, ButtonHoverSubProc, 1, &ref);
-    bool hovered = (ref != 0) && !disabled;
-
-    COLORREF bg = disabled ? kPanel : (pressed ? kCtrlPress : (hovered ? kCtrlHover : kCtrl));
-    COLORREF bd = (dis->itemState & ODS_FOCUS) && !disabled ? kText : kBorder;
-    HBRUSH br = CreateSolidBrush(bg);
-    FillBorderedRect(dc, rc, br, bd);
-    DeleteObject(br);
-
-    wchar_t text[128] = {};
-    GetWindowTextW(dis->hwndItem, text, 128);
-    HGDIOBJ oldF = SelectObject(dc, g_font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, disabled ? kTextDim : kText);
-    DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(dc, oldF);
-}
-
-// Fully custom dark checkbox (eliminates white Win32 frame & black text on all builds).
-LRESULT CALLBACK CheckSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
-    switch (m) {
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_ENABLE:
-    case BM_SETCHECK:
-    case WM_SETFOCUS:
-    case WM_KILLFOCUS: {
-        LRESULT r = DefSubclassProc(h, m, w, l);
-        InvalidateRect(h, nullptr, FALSE);
-        return r;
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT rc; GetClientRect(h, &rc);
-        FillRect(dc, &rc, g_panelBrush);
-
-        bool enabled = IsWindowEnabled(h) != FALSE;
-        bool checked = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        bool focused = (GetFocus() == h);
-
-        int boxSz = S(16);
-        int by = (rc.bottom - boxSz) / 2;
-        RECT box{ 0, by, boxSz, by + boxSz };
-        FillBorderedRect(dc, box, g_ctrlBrush, focused ? kText : (checked && enabled ? kText : kBorder));
-
-        if (checked) {
-            HPEN pen = CreatePen(PS_SOLID, std::max(2, S(2)), enabled ? kText : kTextDim);
-            HGDIOBJ oldP = SelectObject(dc, pen);
-            MoveToEx(dc, box.left + S(3), box.top + boxSz / 2, nullptr);
-            LineTo(dc, box.left + boxSz / 2 - S(1), box.bottom - S(4));
-            LineTo(dc, box.right - S(3), box.top + S(4));
-            SelectObject(dc, oldP);
-            DeleteObject(pen);
-        }
-
-        wchar_t txt[256] = {};
-        GetWindowTextW(h, txt, 256);
-        RECT tr{ boxSz + S(8), 0, rc.right, rc.bottom };
-        HGDIOBJ oldF = SelectObject(dc, g_font);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, enabled ? kText : kTextDim);
-        DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(dc, oldF);
-
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(h, CheckSubProc, 1);
-        break;
-    }
-    return DefSubclassProc(h, m, w, l);
-}
-
-// Fully custom closed-box painting for owner-drawn ComboBoxes (eliminates white box/border/arrow on Win11).
-LRESULT CALLBACK ComboSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
-    bool hovered = (ref != 0);
-    switch (m) {
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_MOUSEMOVE:
-        if (!hovered) {
-            SetWindowSubclass(h, ComboSubProc, 1, 1);
-            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
-            TrackMouseEvent(&tme);
-            InvalidateRect(h, nullptr, FALSE);
-        }
-        break;
-    case WM_MOUSELEAVE:
-        SetWindowSubclass(h, ComboSubProc, 1, 0);
-        InvalidateRect(h, nullptr, FALSE);
-        break;
-    case WM_ENABLE:
-    case WM_SETFOCUS:
-    case WM_KILLFOCUS: {
-        LRESULT r = DefSubclassProc(h, m, w, l);
-        InvalidateRect(h, nullptr, FALSE);
-        return r;
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT rc; GetClientRect(h, &rc);
-        bool enabled = IsWindowEnabled(h) != FALSE;
-        bool focused = (GetFocus() == h);
-        bool dropped = SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0;
-
-        COLORREF bg = !enabled ? kPanel : ((hovered || dropped) ? kCtrlHover : kCtrl);
-        HBRUSH br = CreateSolidBrush(bg);
-        FillBorderedRect(dc, rc, br, (focused || dropped) && enabled ? kText : kBorder);
-        DeleteObject(br);
-
-        int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
-        if (sel >= 0) {
-            int len = (int)SendMessageW(h, CB_GETLBTEXTLEN, sel, 0);
-            if (len > 0) {
-                std::wstring txt((size_t)len + 1, L'\0');
-                SendMessageW(h, CB_GETLBTEXT, sel, (LPARAM)txt.data());
-                txt.resize((size_t)len);
-                RECT tr{ S(8), 0, rc.right - S(24), rc.bottom };
-                HGDIOBJ oldF = SelectObject(dc, g_font);
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, enabled ? kText : kTextDim);
-                DrawTextW(dc, txt.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                SelectObject(dc, oldF);
-            }
-        }
-
-        // Crisp white chevron arrow
-        int cx = rc.right - S(13);
-        int cy = (rc.top + rc.bottom) / 2;
-        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), enabled ? kText : kTextDim);
-        HGDIOBJ oldP = SelectObject(dc, pen);
-        MoveToEx(dc, cx - S(4), cy - S(2), nullptr);
-        LineTo(dc, cx, cy + S(2));
-        LineTo(dc, cx + S(5), cy - S(3));
-        SelectObject(dc, oldP);
-        DeleteObject(pen);
-
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(h, ComboSubProc, 1);
-        break;
-    }
-    return DefSubclassProc(h, m, w, l);
-}
-
-void DrawDarkComboItem(const DRAWITEMSTRUCT* dis) {
-    HDC dc = dis->hDC;
-    RECT rc = dis->rcItem;
-    bool selected = (dis->itemState & ODS_SELECTED) != 0;
-    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    bool isEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
-
-    HBRUSH br = CreateSolidBrush(selected ? kSel : (isEdit ? kCtrl : kPopup));
-    FillRect(dc, &rc, br);
-    DeleteObject(br);
-
-    if (dis->itemID != (UINT)-1) {
-        int len = (int)SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0);
-        if (len > 0) {
-            std::wstring txt((size_t)len + 1, L'\0');
-            SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, (LPARAM)txt.data());
-            txt.resize((size_t)len);
-            RECT tr = rc;
-            tr.left += S(8);
-            tr.right -= S(8);
-            HGDIOBJ oldF = SelectObject(dc, g_font);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, disabled ? kTextDim : kText);
-            DrawTextW(dc, txt.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(dc, oldF);
-        }
-    }
-}
-
-LRESULT HandleTrackbarCustomDraw(NMCUSTOMDRAW* cd) {
-    HWND tb = cd->hdr.hwndFrom;
-    if (cd->dwDrawStage == CDDS_PREPAINT) {
-        RECT full; GetClientRect(tb, &full);
-        FillRect(cd->hdc, &full, g_panelBrush);
-        return CDRF_NOTIFYITEMDRAW;
-    }
-    if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
-        bool enabled = IsWindowEnabled(tb) != FALSE;
-        if (cd->dwItemSpec == TBCD_TICS) return CDRF_SKIPDEFAULT;
-        if (cd->dwItemSpec == TBCD_CHANNEL) {
-            RECT ch; SendMessageW(tb, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
-            RECT th; SendMessageW(tb, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
-            int cy = (ch.top + ch.bottom) / 2;
-            int hh = std::max(2, S(2));
-            RECT track{ ch.left, cy - hh, ch.right, cy + hh };
-            FillRect(cd->hdc, &track, g_trackBrush);
-            int tx = (th.left + th.right) / 2;
-            RECT active{ ch.left, cy - hh, std::max(ch.left, std::min(ch.right, (LONG)tx)), cy + hh };
-            HBRUSH actBr = CreateSolidBrush(enabled ? kText : kTextDim);
-            FillRect(cd->hdc, &active, actBr);
-            DeleteObject(actBr);
-            return CDRF_SKIPDEFAULT;
-        }
-        if (cd->dwItemSpec == TBCD_THUMB) {
-            RECT r = cd->rc;
-            int cx = (r.left + r.right) / 2;
-            int cy = (r.top + r.bottom) / 2;
-            int rad = S(6);
-            HBRUSH tbBr = CreateSolidBrush(enabled ? kText : kTextDim);
-            HPEN pen = CreatePen(PS_SOLID, 1, enabled ? kText : kBorder);
-            HGDIOBJ oldB = SelectObject(cd->hdc, tbBr);
-            HGDIOBJ oldP = SelectObject(cd->hdc, pen);
-            Ellipse(cd->hdc, cx - rad, cy - rad, cx + rad, cy + rad);
-            SelectObject(cd->hdc, oldP);
-            SelectObject(cd->hdc, oldB);
-            DeleteObject(pen);
-            DeleteObject(tbBr);
-            return CDRF_SKIPDEFAULT;
-        }
-    }
-    return CDRF_DODEFAULT;
-}
-
-void DrawEditFrame(HDC dc, HWND child, HWND parent) {
-    if (!child) return;
-    RECT r; GetWindowRect(child, &r);
-    MapWindowPoints(HWND_DESKTOP, parent, (LPPOINT)&r, 2);
-    InflateRect(&r, 1, 1);
-    HPEN pen = CreatePen(PS_SOLID, 1, kBorder);
-    HGDIOBJ oldP = SelectObject(dc, pen);
-    HGDIOBJ oldB = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, oldB);
-    SelectObject(dc, oldP);
-    DeleteObject(pen);
-}
+double g_rxFps = 0, g_rxMbps = 0, g_decFps = 0, g_decMs = 0, g_vcamFps = 0;
+auto g_appStart = std::chrono::steady_clock::now();
 
 void SetStatus(const std::wstring& s) {
-    {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        if (s != g_statusText) {
-            g_statusText = s;
-            time_t t = time(nullptr); tm lt{}; localtime_s(&lt, &t);
-            wchar_t ts[16]; wcsftime(ts, 16, L"%H:%M:%S ", &lt);
-            g_log.push_back(std::wstring(ts) + s);
-            if (g_log.size() > 300) g_log.pop_front();
-            wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-            std::wofstream f(std::wstring(tmp) + L"CloudeCam.log", std::ios::app);
-            f << g_log.back() << L"\n";
-        }
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (s != g_statusText) {
+        g_statusText = s;
+        time_t t = time(nullptr); tm lt{}; localtime_s(&lt, &t);
+        char ts[16]; strftime(ts, sizeof(ts), "%H:%M:%S ", &lt);
+        g_log.push_back(std::string(ts) + js::WideToUtf8(s));
+        if (g_log.size() > 250) g_log.pop_front();
     }
-    if (g_hwnd) PostMessage(g_hwnd, WM_STATUS, 0, 0);
 }
 
-// ---- Wi-Fi auto-discovery (Bonjour / DNS-SD: _cloudecam._tcp) ----
-std::string g_foundHost;
-uint16_t g_foundPort = 0;
+void SendToPhone(const std::string& json) {
+    SOCKET s = g_sock.load();
+    if (s == INVALID_SOCKET) return;
+    std::lock_guard<std::mutex> lk(g_sendMutex);
+    PacketHeader h{ PT_CONTROL, 0, 0, (uint32_t)json.size() };
+    send(s, (const char*)&h, sizeof(h), 0);
+    send(s, json.data(), (int)h.length, 0);
+}
 
+void SendSet(const char* key, const std::string& valJson) {
+    SendToPhone(std::string("{\"cmd\":\"set\",\"key\":\"") + key + "\",\"value\":" + valJson + "}");
+}
+
+std::string PickFileDialog(const wchar_t* filter) {
+    wchar_t buf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{ sizeof(ofn) };
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    return GetOpenFileNameW(&ofn) ? js::WideToUtf8(buf) : "";
+}
+
+// ---- Bonjour discovery ----
 VOID WINAPI ResolveCb(DWORD status, PVOID, PDNS_SERVICE_INSTANCE inst) {
     if (status == ERROR_SUCCESS && inst && inst->ip4Address) {
         IN_ADDR a; a.S_un.S_addr = *inst->ip4Address;
         char ip[INET_ADDRSTRLEN] = {};
         inet_ntop(AF_INET, &a, ip, sizeof(ip));
         std::lock_guard<std::mutex> lk(g_mutex);
-        g_foundHost = ip;
-        g_foundPort = inst->wPort;
+        g_foundHost = ip; g_foundPort = inst->wPort;
     }
     if (inst) DnsServiceFreeInstance(inst);
 }
-
 VOID WINAPI BrowseCb(DWORD, PVOID, PDNS_RECORD rec) {
     for (PDNS_RECORD r = rec; r; r = r->pNext) {
         if (r->wType != DNS_TYPE_PTR || !r->Data.PTR.pNameHost || r->dwTtl == 0) continue;
         DNS_SERVICE_RESOLVE_REQUEST rr{};
         rr.Version = DNS_QUERY_REQUEST_VERSION1;
-        rr.InterfaceIndex = 0;
         rr.QueryName = r->Data.PTR.pNameHost;
         rr.pResolveCompletionCallback = ResolveCb;
         auto* cancel = new DNS_SERVICE_CANCEL{};
@@ -419,12 +154,10 @@ VOID WINAPI BrowseCb(DWORD, PVOID, PDNS_RECORD rec) {
     }
     if (rec) DnsRecordListFree(rec, DnsFreeRecordList);
 }
-
 void StartDiscovery() {
     static DNS_SERVICE_CANCEL cancel{};
     DNS_SERVICE_BROWSE_REQUEST req{};
     req.Version = DNS_QUERY_REQUEST_VERSION1;
-    req.InterfaceIndex = 0;
     req.QueryName = L"_cloudecam._tcp.local";
     req.pBrowseCallback = BrowseCb;
     DnsServiceBrowse(&req, &cancel);
@@ -440,24 +173,13 @@ bool RecvAll(SOCKET s, void* buf, int len) {
     return true;
 }
 
-bool SendControl(SOCKET s, const char* json) {
-    std::lock_guard<std::mutex> lk(g_sendMutex);
-    PacketHeader h{ PT_CONTROL, 0, 0, (uint32_t)strlen(json) };
-    return send(s, (const char*)&h, sizeof(h), 0) == sizeof(h) && send(s, json, (int)h.length, 0) == (int)h.length;
-}
-
-void SendToPhone(const std::string& json) {
-    SOCKET s = g_sock.load();
-    if (s != INVALID_SOCKET) SendControl(s, json.c_str());
-}
-
 void RunSession(SOCKET s, const std::wstring& via) {
     VideoDecoder dec;
     g_sock.store(s);
-    if (g_hwnd) PostMessage(g_hwnd, WM_LINK, 1, 0);
+    g_linked.store(true);
     SetStatus(L"Connected via " + via + L" - waiting for video");
-    SendControl(s, "{\"cmd\":\"keyframe\"}");
-    SendControl(s, "{\"cmd\":\"state\"}");
+    SendToPhone("{\"cmd\":\"keyframe\"}");
+    SendToPhone("{\"cmd\":\"state\"}");
     std::vector<uint8_t> payload;
     int fails = 0;
     while (g_run) {
@@ -469,26 +191,32 @@ void RunSession(SOCKET s, const std::wstring& via) {
 
         if (h.type == PT_HELLO) {
             std::string j((char*)payload.data(), payload.size());
-            int w = atoi(ctl::Raw(j, "width").c_str()); if (w <= 0) w = 1920;
-            int hh = atoi(ctl::Raw(j, "height").c_str()); if (hh <= 0) hh = 1080;
-            int fps = atoi(ctl::Raw(j, "fps").c_str()); if (fps <= 0) fps = 30;
-            std::string codec = ctl::Raw(j, "codec"); if (codec.empty()) codec = "h264";
+            int w = std::max(2, js::Int(j, "width", 1920));
+            int hh = std::max(2, js::Int(j, "height", 1080));
+            int fps = std::max(1, js::Int(j, "fps", 30));
+            std::string codec = js::Raw(j, "codec"); if (codec.empty()) codec = "h264";
             if (!dec.Init(codec, w, hh, fps)) {
                 if (codec == "hevc") {
-                    SetStatus(L"HEVC decoder missing - falling back to H.264 (install HEVC Video Extensions for best quality)");
-                    SendControl(s, "{\"cmd\":\"codec\",\"value\":\"h264\"}");
+                    SetStatus(L"HEVC decoder missing - falling back to H.264");
+                    SendToPhone("{\"cmd\":\"codec\",\"value\":\"h264\"}");
                     continue;
                 }
                 SetStatus(L"Decoder init failed");
                 break;
             }
-            SetStatus(L"Streaming " + ctl::Utf8ToWide(codec) + L" " + std::to_wstring(w) + L"x" +
-                      std::to_wstring(hh) + L"@" + std::to_wstring(fps) +
-                      (dec.Accelerated() ? L" (GPU decode)" : L" (CPU decode)") + L" via " + via);
-            SendControl(s, "{\"cmd\":\"keyframe\"}");
+            SetStatus(L"Streaming " + js::Utf8ToWide(codec) + L" " + std::to_wstring(w) + L"x" + std::to_wstring(hh) +
+                      L"@" + std::to_wstring(fps) + (dec.Accelerated() ? L" (GPU)" : L" (CPU)") + L" via " + via);
+            SendToPhone("{\"cmd\":\"keyframe\"}");
         } else if (h.type == PT_STATE) {
-            { std::lock_guard<std::mutex> lk(g_mutex); g_stateJson.assign((char*)payload.data(), payload.size()); }
-            if (g_hwnd) PostMessage(g_hwnd, WM_STATE, 0, 0);
+            std::lock_guard<std::mutex> lk(g_mutex);
+            g_stateJson.assign((char*)payload.data(), payload.size());
+        } else if (h.type == PT_AUDIO && payload.size() > sizeof(AudioPacketHeader)) {
+            AudioPacketHeader ah; memcpy(&ah, payload.data(), sizeof(ah));
+            size_t pcmBytes = payload.size() - sizeof(ah);
+            size_t frames = (ah.channels > 0) ? (pcmBytes / (ah.channels * 2)) : 0;
+            if (frames > 0 && ah.bitsPerSample == 16) {
+                g_audio.PushPhonePcm(reinterpret_cast<const int16_t*>(payload.data() + sizeof(ah)), frames, ah.sampleRate, ah.channels);
+            }
         } else if (h.type == PT_VIDEO && payload.size() > 8 && dec.Ready()) {
             g_rxPackets++; g_rxBytes += payload.size();
             uint64_t pts; memcpy(&pts, payload.data(), 8);
@@ -500,7 +228,7 @@ void RunSession(SOCKET s, const std::wstring& via) {
                 });
             g_decodeUs += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
             g_decodeN++;
-            if (!ok && ++fails > 30) { SendControl(s, "{\"cmd\":\"keyframe\"}"); fails = 0; }
+            if (!ok && ++fails > 30) { SendToPhone("{\"cmd\":\"keyframe\"}"); fails = 0; }
         }
     }
 }
@@ -512,39 +240,30 @@ void NetworkThread() {
     StartDiscovery();
     while (g_run) {
         SOCKET s = INVALID_SOCKET;
-        std::wstring via;
-        std::wstring diag;
-        // 1) USB through Apple's usbmuxd
+        std::wstring via, diag;
         if (!usbmux::DaemonReachable()) {
-            diag = L"USB: Apple Devices / iTunes service not running (install Apple Devices from the Microsoft Store). ";
+            diag = L"USB: Apple Devices service not running. ";
         } else {
             auto ids = usbmux::ListDevices();
-            if (ids.empty()) diag = L"USB: no iPhone detected (unlock it and tap Trust). ";
+            if (ids.empty()) diag = L"USB: no iPhone detected. ";
             for (int id : ids) {
                 s = usbmux::Connect(id, kPhonePort);
                 if (s != INVALID_SOCKET) { via = L"USB"; break; }
-                diag = L"USB: iPhone found but the app isn't answering (open CloudeCam on the phone). ";
+                diag = L"USB: iPhone found, open CloudeCam app. ";
             }
         }
-        // 2) Wi-Fi: prefer explicit manual IP when requested, else auto-discovered phone, else LAN scan.
         if (s == INVALID_SOCKET) {
             std::string host; uint16_t port = kPhonePort;
             {
                 std::lock_guard<std::mutex> lk(g_mutex);
-                if (g_wifiRequested && !g_wifiHost.empty()) {
-                    host = g_wifiHost;
-                    port = kPhonePort;
-                } else if (!g_foundHost.empty()) {
-                    host = g_foundHost;
-                    if (g_foundPort) port = g_foundPort;
-                }
+                if (g_wifiRequested && !g_wifiHost.empty()) { host = g_wifiHost; port = kPhonePort; }
+                else if (!g_foundHost.empty()) { host = g_foundHost; if (g_foundPort) port = g_foundPort; }
             }
             if (host.empty()) {
                 static int tick = 0;
                 if ((tick++ % 3) == 0) {
-                    SetStatus(L"Scanning the Wi-Fi network for the phone app...");
+                    SetStatus(L"Scanning Wi-Fi for CloudeCam...");
                     host = ScanLanForPhone(kPhonePort);
-                    if (!host.empty()) SetStatus(L"Found phone on Wi-Fi at " + ctl::Utf8ToWide(host));
                 }
             }
             if (!host.empty()) {
@@ -552,17 +271,11 @@ void NetworkThread() {
                 hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
                 if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) == 0 && res) {
                     SOCKET t = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                    if (t != INVALID_SOCKET && connect(t, res->ai_addr, (int)res->ai_addrlen) == 0) {
-                        s = t; via = L"Wi-Fi";
-                    } else {
-                        if (t != INVALID_SOCKET) closesocket(t);
-                        diag += L"Wi-Fi: couldn't connect to " + ctl::Utf8ToWide(host) + L". ";
-                    }
+                    if (t != INVALID_SOCKET && connect(t, res->ai_addr, (int)res->ai_addrlen) == 0) { s = t; via = L"Wi-Fi"; }
+                    else if (t != INVALID_SOCKET) closesocket(t);
                     freeaddrinfo(res);
                 }
-            } else {
-                diag += L"Wi-Fi: no phone found yet (same network, app open). ";
-            }
+            } else { diag += L"Wi-Fi: no phone found yet."; }
         }
         if (s == INVALID_SOCKET) {
             SetStatus(L"Searching... " + diag);
@@ -574,32 +287,22 @@ void NetworkThread() {
         RunSession(s, via);
         SOCKET old = g_sock.exchange(INVALID_SOCKET);
         if (old != INVALID_SOCKET) closesocket(old);
-        if (g_hwnd) PostMessage(g_hwnd, WM_LINK, 0, 0);
-        if (g_run) {
-            SetStatus(L"Disconnected (no data from phone for 8s, or phone app closed) - reconnecting");
-            Sleep(500);
-        }
+        g_linked.store(false);
+        if (g_run) { SetStatus(L"Disconnected - reconnecting..."); Sleep(500); }
     }
-    MFShutdown();
-    CoUninitialize();
-    WSACleanup();
+    MFShutdown(); CoUninitialize(); WSACleanup();
 }
 
 bool IsRegistered() {
     HKEY k;
     std::wstring path = L"Software\\Classes\\CLSID\\" CLOUDECAM_CLSID_STR L"\\InprocServer32";
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return false;
-    RegCloseKey(k);
-    return true;
+    RegCloseKey(k); return true;
 }
-
 std::wstring ExeDir() {
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(nullptr, p, MAX_PATH);
-    std::wstring s(p);
-    return s.substr(0, s.find_last_of(L'\\'));
+    wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s(p); return s.substr(0, s.find_last_of(L'\\'));
 }
-
 bool InstallCameraDriver() {
     std::wstring src = ExeDir() + L"\\cloudecam_vcam.dll";
     std::wstring args = L"/c mkdir \"%ProgramFiles%\\CloudeCam\" 2>nul & copy /y \"" + src +
@@ -608,390 +311,669 @@ bool InstallCameraDriver() {
                         L"if exist \"" + ExeDir() + L"\\softcam.dll\" ( copy /y \"" + ExeDir() + L"\\softcam.dll\" \"%ProgramFiles%\\CloudeCam\\softcam.dll\" & "
                         L"regsvr32 /s \"%ProgramFiles%\\CloudeCam\\softcam.dll\" )";
     SHELLEXECUTEINFOW sei{ sizeof(sei) };
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-    sei.lpVerb = L"runas";
-    sei.lpFile = L"cmd.exe";
-    sei.lpParameters = args.c_str();
-    sei.nShow = SW_HIDE;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS; sei.lpVerb = L"runas"; sei.lpFile = L"cmd.exe";
+    sei.lpParameters = args.c_str(); sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei)) return false;
-    WaitForSingleObject(sei.hProcess, 20000);
-    CloseHandle(sei.hProcess);
+    WaitForSingleObject(sei.hProcess, 20000); CloseHandle(sei.hProcess);
     return IsRegistered();
 }
-
 bool StartVirtualCamera() {
     HRESULT hr = MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource,
                                        MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser,
                                        L"Cloude Camera", CLOUDECAM_CLSID_STR, nullptr, 0, &g_vcam);
-    if (FAILED(hr)) return false;
-    return SUCCEEDED(g_vcam->Start(nullptr));
+    return SUCCEEDED(hr) && SUCCEEDED(g_vcam->Start(nullptr));
 }
 
-void UpdatePanelScroll() {
-    RECT rc; GetClientRect(g_panel, &rc);
-    SCROLLINFO si{ sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, std::max(0, g_panelContentH - 1), (UINT)rc.bottom, g_panelScroll };
-    SetScrollInfo(g_panel, SB_VERT, &si, TRUE);
+// ---- D3D11 helpers ----
+void CreateRTV() {
+    ComPtr<ID3D11Texture2D> back;
+    g_swap->GetBuffer(0, IID_PPV_ARGS(&back));
+    g_d3d->CreateRenderTargetView(back.Get(), nullptr, &g_rtv);
 }
-
-void ScrollPanelTo(int pos) {
-    RECT rc; GetClientRect(g_panel, &rc);
-    int maxPos = std::max(0, g_panelContentH - (int)rc.bottom);
-    pos = std::max(0, std::min(pos, maxPos));
-    int dy = g_panelScroll - pos;
-    if (dy) {
-        g_panelScroll = pos;
-        ScrollWindowEx(g_panel, 0, dy, nullptr, nullptr, nullptr, nullptr, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+bool InitD3D(HWND hwnd) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 2; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    D3D_FEATURE_LEVEL fl;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                             D3D11_SDK_VERSION, &sd, &g_swap, &g_d3d, &fl, &g_ctx))) return false;
+    CreateRTV();
+    return true;
+}
+void UploadPreviewTexture(const uint32_t* bgra, int w, int h) {
+    if (!bgra || w < 2 || h < 2) return;
+    if (!g_pvTex || g_pvTexW != w || g_pvTexH != h) {
+        g_pvTex.Reset(); g_pvSrv.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = DXGI_USAGE_DYNAMIC; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g_d3d->CreateTexture2D(&td, nullptr, &g_pvTex))) return;
+        g_d3d->CreateShaderResourceView(g_pvTex.Get(), nullptr, &g_pvSrv);
+        g_pvTexW = w; g_pvTexH = h;
     }
-    UpdatePanelScroll();
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (SUCCEEDED(g_ctx->Map(g_pvTex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        for (int y = 0; y < h; ++y) {
+            memcpy((uint8_t*)m.pData + (size_t)y * m.RowPitch, bgra + (size_t)y * w, (size_t)w * 4);
+        }
+        g_ctx->Unmap(g_pvTex.Get(), 0);
+    }
 }
 
-LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+void ApplyCamoStudioTheme() {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 0.0f; st.ChildRounding = 8.0f; st.FrameRounding = 6.0f;
+    st.GrabRounding = 6.0f; st.PopupRounding = 8.0f; st.ScrollbarRounding = 8.0f;
+    st.TabRounding = 6.0f; st.FramePadding = ImVec2(9, 5); st.ItemSpacing = ImVec2(8, 7);
+    st.WindowBorderSize = 0.0f; st.ChildBorderSize = 1.0f; st.FrameBorderSize = 1.0f;
+    ImVec4* c = st.Colors;
+    c[ImGuiCol_WindowBg]         = ImVec4(0.06f, 0.06f, 0.08f, 1.0f);
+    c[ImGuiCol_ChildBg]          = ImVec4(0.10f, 0.10f, 0.13f, 1.0f);
+    c[ImGuiCol_PopupBg]          = ImVec4(0.11f, 0.11f, 0.15f, 0.98f);
+    c[ImGuiCol_Border]           = ImVec4(0.22f, 0.22f, 0.28f, 1.0f);
+    c[ImGuiCol_FrameBg]          = ImVec4(0.15f, 0.15f, 0.19f, 1.0f);
+    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.20f, 0.20f, 0.26f, 1.0f);
+    c[ImGuiCol_FrameBgActive]    = ImVec4(0.24f, 0.24f, 0.31f, 1.0f);
+    c[ImGuiCol_Button]           = ImVec4(0.16f, 0.16f, 0.21f, 1.0f);
+    c[ImGuiCol_ButtonHovered]    = ImVec4(0.23f, 0.23f, 0.30f, 1.0f);
+    c[ImGuiCol_ButtonActive]     = ImVec4(0.30f, 0.30f, 0.38f, 1.0f);
+    c[ImGuiCol_SliderGrab]       = ImVec4(0.95f, 0.95f, 0.98f, 1.0f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(1.00f, 1.00f, 1.00f, 1.0f);
+    c[ImGuiCol_CheckMark]        = ImVec4(0.95f, 0.95f, 0.98f, 1.0f);
+    c[ImGuiCol_Text]             = ImVec4(0.95f, 0.95f, 0.97f, 1.0f);
+    c[ImGuiCol_TextDisabled]     = ImVec4(0.50f, 0.50f, 0.58f, 1.0f);
+    c[ImGuiCol_Header]           = ImVec4(0.20f, 0.20f, 0.27f, 1.0f);
+    c[ImGuiCol_HeaderHovered]    = ImVec4(0.26f, 0.26f, 0.34f, 1.0f);
+    c[ImGuiCol_Tab]              = ImVec4(0.13f, 0.13f, 0.17f, 1.0f);
+    c[ImGuiCol_TabHovered]       = ImVec4(0.22f, 0.22f, 0.29f, 1.0f);
+    c[ImGuiCol_TabSelected]      = ImVec4(0.24f, 0.24f, 0.32f, 1.0f);
+}
+
+void DrawVuMeter(const char* label, float db) {
+    float frac = std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
+    ImVec4 col = (db > -3.0f) ? ImVec4(0.95f, 0.28f, 0.28f, 1) :
+                 (db > -12.0f) ? ImVec4(0.96f, 0.80f, 0.22f, 1) : ImVec4(0.28f, 0.86f, 0.45f, 1);
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
+    char txt[32]; snprintf(txt, sizeof(txt), "%s %.0f dB", label, db);
+    ImGui::ProgressBar(frac, ImVec2(-1, 14), txt);
+    ImGui::PopStyleColor();
+}
+
+LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return true;
     switch (m) {
-    case WM_COMMAND: case WM_HSCROLL:
-        return SendMessageW(g_hwnd, m, w, l);
-    case WM_MEASUREITEM: {
-        auto* mi = (MEASUREITEMSTRUCT*)l;
-        if (mi->CtlType == ODT_COMBOBOX) { mi->itemHeight = S(24); return TRUE; }
-        break;
-    }
-    case WM_DRAWITEM: {
-        auto* dis = (DRAWITEMSTRUCT*)l;
-        if (dis->CtlType == ODT_COMBOBOX) { DrawDarkComboItem(dis); return TRUE; }
-        if (dis->CtlType == ODT_BUTTON) { DrawDarkButton(dis); return TRUE; }
-        break;
-    }
-    case WM_NOTIFY: {
-        auto* hdr = (NMHDR*)l;
-        if (hdr->code == NM_CUSTOMDRAW) {
-            wchar_t cls[32] = {}; GetClassNameW(hdr->hwndFrom, cls, 32);
-            if (!_wcsicmp(cls, TRACKBAR_CLASSW)) return HandleTrackbarCustomDraw((NMCUSTOMDRAW*)l);
+    case WM_SIZE:
+        if (g_d3d && w != SIZE_MINIMIZED) {
+            g_rtv.Reset();
+            g_swap->ResizeBuffers(0, LOWORD(l), HIWORD(l), DXGI_FORMAT_UNKNOWN, 0);
+            CreateRTV();
         }
-        break;
-    }
-    case WM_ERASEBKGND: {
-        RECT r; GetClientRect(h, &r);
-        FillRect((HDC)w, &r, g_panelBrush);
-        return 1;
-    }
-    case WM_CTLCOLORLISTBOX: {
-        HDC dc = (HDC)w;
-        SetBkColor(dc, kPopup);
-        SetTextColor(dc, kText);
-        return (LRESULT)g_popupBrush;
-    }
-    case WM_CTLCOLOREDIT: {
-        HDC dc = (HDC)w;
-        SetBkColor(dc, kEditBg);
-        SetTextColor(dc, kText);
-        return (LRESULT)g_editBrush;
-    }
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
-        HDC dc = (HDC)w;
-        bool head = false;
-        for (HWND hd : ctl::g_headings) if (hd == (HWND)l) head = true;
-        SetBkColor(dc, kPanel);
-        SetTextColor(dc, head ? kHeading : kText);
-        return (LRESULT)g_panelBrush;
-    }
-    case WM_VSCROLL: {
-        SCROLLINFO si{ sizeof(si), SIF_ALL }; GetScrollInfo(h, SB_VERT, &si);
-        int pos = si.nPos;
-        switch (LOWORD(w)) {
-        case SB_LINEUP: pos -= S(30); break;
-        case SB_LINEDOWN: pos += S(30); break;
-        case SB_PAGEUP: pos -= (int)si.nPage; break;
-        case SB_PAGEDOWN: pos += (int)si.nPage; break;
-        case SB_THUMBTRACK: pos = si.nTrackPos; break;
-        }
-        ScrollPanelTo(pos);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mm = (MINMAXINFO*)l;
+        mm->ptMinTrackSize.x = 1080; mm->ptMinTrackSize.y = 660;
         return 0;
     }
-    case WM_MOUSEWHEEL:
-        ScrollPanelTo(g_panelScroll - GET_WHEEL_DELTA_WPARAM(w) / 120 * S(60));
+    case WM_DESTROY:
+        g_run = false;
+        if (SOCKET s = g_sock.exchange(INVALID_SOCKET); s != INVALID_SOCKET) { shutdown(s, SD_BOTH); closesocket(s); }
+        PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
 
-void Layout(HWND hwnd) {
-    RECT rc; GetClientRect(hwnd, &rc);
-    const int cw = rc.right, ch = rc.bottom;
-    const int mg = S(18), panelW = S(416);
-    const int leftW = std::max(S(320), cw - panelW - 2 * mg);
-    MoveWindow(g_panel, cw - panelW, 0, panelW, ch, TRUE);
-    UpdatePanelScroll();
-    MoveWindow(g_title, mg, S(12), leftW, S(32), TRUE);
-    MoveWindow(g_status, mg, S(46), leftW, S(24), TRUE);
-    const int top = S(78);
-    const int below = S(26) + S(66) + S(36) + S(90) + S(24);
-    const int pvH = std::max(S(150), std::min(leftW * 9 / 16, ch - top - below));
-    g_pv = { mg, top, mg + leftW, top + pvH };
-    int y = top + pvH + S(10);
-    MoveWindow(g_stats, mg, y, leftW, S(24), TRUE); y += S(28);
-    MoveWindow(g_phoneStatus, mg, y, leftW, S(64), TRUE); y += S(68);
-    MoveWindow(g_ipLabel, mg, y + S(4), S(210), S(22), TRUE);
-    MoveWindow(g_ipEdit, mg + S(214), y + S(1), S(156), S(24), TRUE);
-    MoveWindow(g_ipBtn, mg + S(380), y, S(124), S(26), TRUE);
-    y += S(38);
-    MoveWindow(g_logEdit, mg, y, leftW, std::max(S(60), ch - y - mg), TRUE);
-    InvalidateRect(hwnd, nullptr, TRUE);
-}
+void DrawInspector(const std::string& stJson, bool linked, const std::vector<uint32_t>& curFrame, int curW, int curH) {
+    if (!ImGui::BeginTabBar("InspectorTabs", ImGuiTabBarFlags_FittingPolicyScroll)) return;
 
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE: {
-        HINSTANCE inst = GetModuleHandleW(nullptr);
-        g_sc = GetDpiForWindow(hwnd) / 96.0;
-        auto mkfont = [&](int px, int weight, const wchar_t* face) {
-            return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
-        };
-        g_font = mkfont(14, FW_NORMAL, L"Segoe UI");
-        g_fontBold = mkfont(14, FW_SEMIBOLD, L"Segoe UI");
-        g_fontTitle = mkfont(24, FW_SEMIBOLD, L"Segoe UI");
-        g_fontMono = mkfont(13, FW_NORMAL, L"Consolas");
+    // ===================== 1. CAMERA =====================
+    if (ImGui::BeginTabItem("Camera")) {
+        ImGui::BeginDisabled(!linked);
 
-        g_bgBrush     = CreateSolidBrush(kBg);
-        g_panelBrush  = CreateSolidBrush(kPanel);
-        g_editBrush   = CreateSolidBrush(kEditBg);
-        g_ctrlBrush   = CreateSolidBrush(kCtrl);
-        g_popupBrush  = CreateSolidBrush(kPopup);
-        g_borderBrush = CreateSolidBrush(kBorder);
-        g_trackBrush  = CreateSolidBrush(kTrack);
+        bool lowLat = js::Bool(stJson, "lowestLatency");
+        if (ImGui::Checkbox("Lowest Latency Mode", &lowLat)) SendSet("lowestLatency", lowLat ? "true" : "false");
+        ui::InfoTip("Lowest Latency Mode",
+                    "Minimum delay for live calls/gaming (8-bit sRGB, stab off, zero effects, zero frame delay).",
+                    "Turns off 10-bit Log/HDR, face retouch, background blur, and stabilization.");
 
-        auto st = [&](const wchar_t* t) { return CreateWindowW(L"STATIC", t, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, inst, nullptr); };
-        g_title = st(L"CloudeCam");
-        g_status = st(L"");
-        g_stats = st(L"");
-        g_phoneStatus = st(L"");
-        g_ipLabel = st(L"Manual IP (only if auto fails)");
-        g_ipEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
-        g_ipBtn = CreateWindowW(L"BUTTON", L"Connect Wi-Fi", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, hwnd, (HMENU)ID_CONNECT, inst, nullptr);
-        g_logEdit = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                  0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
+        auto lenses = js::Arr(js::Raw(stJson, "lenses"));
+        std::string curLens = js::Raw(stJson, "lens");
+        if (!lenses.empty() && ImGui::BeginCombo("Lens", curLens.c_str())) {
+            for (auto& l : lenses) {
+                if (ImGui::Selectable(l.c_str(), l == curLens)) SendSet("lens", "\"" + l + "\"");
+            }
+            ImGui::EndCombo();
+        }
 
-        g_panel = CreateWindowExW(0, L"CloudeCamPanel", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
-                                  0, 0, S(416), 100, hwnd, nullptr, inst, nullptr);
-        ctl::g_send = [](const std::string& j) { SendToPhone(j); };
-        g_panelContentH = ctl::Create(g_panel, inst, g_sc, S(416) - GetSystemMetrics(SM_CXVSCROLL));
+        auto modes = js::Arr(js::Raw(stJson, "modes"));
+        auto mLabels = js::Arr(js::Raw(stJson, "modeLabels"));
+        std::string curMode = js::Raw(stJson, "mode");
+        std::string curML = curMode;
+        for (size_t i = 0; i < modes.size(); ++i) if (modes[i] == curMode && i < mLabels.size()) curML = mLabels[i] + "  " + modes[i];
+        if (!modes.empty() && ImGui::BeginCombo("Resolution", curML.c_str())) {
+            for (size_t i = 0; i < modes.size(); ++i) {
+                std::string lbl = (i < mLabels.size() ? mLabels[i] + "  " : "") + modes[i];
+                if (ImGui::Selectable(lbl.c_str(), modes[i] == curMode)) SendSet("mode", "\"" + modes[i] + "\"");
+            }
+            ImGui::EndCombo();
+        }
 
-        EnumChildWindows(hwnd, [](HWND c, LPARAM l) -> BOOL { SendMessageW(c, WM_SETFONT, l, TRUE); return TRUE; }, (LPARAM)g_font);
-        SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontTitle, TRUE);
-        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        SendMessageW(g_logEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-        for (HWND hd : ctl::g_headings) SendMessageW(hd, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        auto fpsOpts = js::Arr(js::Raw(stJson, "fpsOptions"));
+        std::string curFps = js::Raw(stJson, "fps");
+        if (!fpsOpts.empty() && ImGui::BeginCombo("Frame rate", curFps.c_str())) {
+            for (auto& f : fpsOpts) if (ImGui::Selectable((f + " fps").c_str(), f == curFps)) SendSet("fps", f);
+            ImGui::EndCombo();
+        }
 
-        // Dark title bar (Win10/Win11) + caption color (Win11)
-        BOOL dark = TRUE;
-        DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
-        COLORREF cap = kBg, capTxt = kText;
-        DwmSetWindowAttribute(hwnd, 35, &cap, sizeof(cap));
-        DwmSetWindowAttribute(hwnd, 36, &capTxt, sizeof(capTxt));
+        const char* codecs[] = {"HEVC", "H.264"};
+        std::string curCodec = js::Raw(stJson, "codec");
+        if (ImGui::BeginCombo("Codec", curCodec.empty() ? "HEVC" : curCodec.c_str())) {
+            for (auto* c : codecs) if (ImGui::Selectable(c, curCodec == c)) SendSet("codec", std::string("\"") + c + "\"");
+            ImGui::EndCombo();
+        }
+        ui::InfoTip("HEVC vs H.264", "HEVC is sharper at lower bitrate and supports 10-bit Log/HDR.",
+                    "Requires Microsoft Store HEVC Video Extensions on Windows if GPU lacks built-in decode.");
 
-        ApplyDarkThemeWindow(g_panel, L"DarkMode_Explorer");
-        ApplyDarkThemeWindow(g_logEdit, L"DarkMode_Explorer");
-        ApplyDarkThemeWindow(g_ipEdit, L"DarkMode_CFD");
-        SetWindowSubclass(g_ipBtn, ButtonHoverSubProc, 1, 0);
+        bool autoBr = js::Bool(stJson, "autoBitrate", true);
+        if (ImGui::Checkbox("Auto bitrate", &autoBr)) SendSet("autoBitrate", autoBr ? "true" : "false");
+        float effBr = js::Float(stJson, "effBitrate", 30.0f);
+        if (!autoBr) {
+            float br = js::Float(stJson, "bitrate", 30.0f);
+            if (ImGui::SliderFloat("Bitrate (Mbps)", &br, 4, 200, "%.0f")) SendSet("bitrate", std::to_string((int)br));
+        } else {
+            ImGui::TextDisabled("Active bitrate: %.0f Mbps", effBr);
+        }
 
-        auto hookPanelChild = [](HWND c, LPARAM) -> BOOL {
-            wchar_t cls[32] = {}; GetClassNameW(c, cls, 32);
-            if (!_wcsicmp(cls, L"ComboBox")) {
-                ApplyDarkThemeWindow(c, L"DarkMode_CFD");
-                COMBOBOXINFO cbi{ sizeof(cbi) };
-                if (GetComboBoxInfo(c, &cbi) && cbi.hwndList) {
-                    ApplyDarkThemeWindow(cbi.hwndList, L"DarkMode_Explorer");
+        static const char* crops[] = {"16:9 wide", "9:16 tall", "1:1 square", "4:3", "3:4"};
+        int crop = std::clamp(js::Int(stJson, "crop"), 0, 4);
+        if (ImGui::Combo("Frame crop", &crop, crops, 5)) SendSet("crop", std::to_string(crop));
+        ui::InfoTip("Square-sensor / Smart Crop",
+                    "On iPhone 17 Pro Max front camera, natively crops 16:9 / 9:16 / 1:1 / 4:3 / 3:4 from the square sensor. Rear & Cinematic use clean center-crop.",
+                    "Non-16:9 formats may change stream resolution briefly while re-initializing.");
+
+        static const char* rots[] = {"Auto (Horizon)", "0°", "90°", "180°", "270°"};
+        int ang = std::clamp(js::Int(stJson, "angle"), 0, 4);
+        if (ImGui::Combo("Rotate", &ang, rots, 5)) SendSet("angle", std::to_string(ang));
+        ui::InfoTip("Auto (Horizon) Rotation",
+                    "Uses Apple RotationCoordinator so holding the phone upright keeps 16:9 and 9:16 upright on PC.",
+                    "Pick a manual angle if your phone is mounted upside down or on an overhead rig.");
+
+        bool mirror = js::Bool(stJson, "mirror");
+        if (ImGui::Checkbox("Mirror", &mirror)) SendSet("mirror", mirror ? "true" : "false");
+        ImGui::SameLine();
+        bool cs = js::Bool(stJson, "centerStage");
+        if (ImGui::Checkbox("Center Stage", &cs)) SendSet("centerStage", cs ? "true" : "false");
+        ui::InfoTip("Center Stage Auto-Framing", "Keeps you centered automatically as you move.",
+                    "Overrides manual crop framing on front camera.");
+
+        ImGui::Separator();
+        bool cin = js::Bool(stJson, "cinematic");
+        if (ImGui::Checkbox("Cinematic Video (default f/2.0)", &cin)) SendSet("cinematic", cin ? "true" : "false");
+        ui::InfoTip("Cinematic Video", "Real-time depth bokeh and tap-to-rack focus tracking.",
+                    "Adds slight latency; non-16:9 frames use clean center-crop.");
+        if (js::Bool(stJson, "cinematicActive")) {
+            float apMin = js::Float(stJson, "apMin", 1.4f), apMax = js::Float(stJson, "apMax", 16.0f);
+            float ap = js::Float(stJson, "aperture", 2.0f);
+            if (ImGui::SliderFloat("Aperture (f/)", &ap, apMin, apMax, "f/%.1f")) SendSet("aperture", std::to_string(ap));
+        }
+
+        static const char* stabs[] = {"Off (lowest latency)", "Low Latency", "Standard", "Cinematic", "Cinematic Extended", "Cin. Ext. Enhanced", "Preview Optimized", "Auto"};
+        int stab = std::clamp(js::Int(stJson, "stab"), 0, 7);
+        if (ImGui::Combo("Stabilization", &stab, stabs, 8)) SendSet("stab", std::to_string(stab));
+
+        float zMin = js::Float(stJson, "zMin", 0.5f), zMax = js::Float(stJson, "zMax", 10.0f);
+        float z = js::Float(stJson, "zoom", 1.0f);
+        if (ImGui::SliderFloat("Zoom", &z, zMin, zMax, "%.2fx")) SendSet("zoom", std::to_string(z));
+        for (float zp : {0.5f, 1.0f, 2.0f, 3.0f, 5.0f}) {
+            char b[16]; snprintf(b, sizeof(b), zp < 1 ? "0.5x" : "%.0fx", zp);
+            if (ImGui::SmallButton(b)) SendSet("zoom", std::to_string(std::clamp(zp, zMin, zMax)));
+            ImGui::SameLine();
+        }
+        ImGui::NewLine();
+
+        float torch = js::Float(stJson, "torchPct", 0);
+        if (ImGui::SliderFloat("Flash / Torch", &torch, 0, 100, "%.0f%%")) SendSet("torchPct", std::to_string(torch));
+        bool ll = js::Bool(stJson, "lowLight", true);
+        if (ImGui::Checkbox("Low-light boost", &ll)) SendSet("lowLight", ll ? "true" : "false");
+        ImGui::SameLine();
+        bool lAE = js::Bool(stJson, "lockExposure");
+        if (ImGui::Checkbox("Lock AE", &lAE)) SendSet("lockExposure", lAE ? "true" : "false");
+        ImGui::SameLine();
+        bool lAF = js::Bool(stJson, "lockFocus");
+        if (ImGui::Checkbox("Lock AF", &lAF)) SendSet("lockFocus", lAF ? "true" : "false");
+
+        float ev = js::Float(stJson, "ev", 0);
+        if (ImGui::SliderFloat("Exposure (EV)", &ev, -3, 3, "%+.1f")) SendSet("ev", std::to_string(ev));
+        bool mExp = js::Bool(stJson, "manualExp");
+        if (ImGui::Checkbox("Manual Exposure", &mExp)) SendSet("manualExp", mExp ? "true" : "false");
+        if (mExp) {
+            float iso = js::Float(stJson, "iso", 200);
+            float sh = js::Float(stJson, "shutter", 60);
+            if (ImGui::SliderFloat("ISO", &iso, 25, 3200, "%.0f")) SendSet("iso", std::to_string((int)iso));
+            if (ImGui::SliderFloat("Shutter (1/x)", &sh, 30, 1000, "1/%.0f")) SendSet("shutter", std::to_string((int)sh));
+        }
+        bool mFoc = js::Bool(stJson, "manualFocus");
+        if (ImGui::Checkbox("Manual Focus", &mFoc)) SendSet("manualFocus", mFoc ? "true" : "false");
+        if (mFoc) {
+            float fp = js::Float(stJson, "focus", 0.5f);
+            if (ImGui::SliderFloat("Focus Pos", &fp, 0, 1, "%.2f")) SendSet("focus", std::to_string(fp));
+        }
+        bool mWB = js::Bool(stJson, "manualWB");
+        if (ImGui::Checkbox("Manual White Balance", &mWB)) SendSet("manualWB", mWB ? "true" : "false");
+        if (mWB) {
+            float kv = js::Float(stJson, "kelvin", 5000);
+            if (ImGui::SliderFloat("Kelvin", &kv, 2500, 8000, "%.0f K")) SendSet("kelvin", std::to_string((int)kv));
+        }
+
+        ImGui::Separator();
+        bool dim = js::Bool(stJson, "dim");
+        if (ImGui::Checkbox("Blank phone screen now", &dim)) SendSet("dim", dim ? "true" : "false");
+        bool autoDim = js::Bool(stJson, "autoDim", true);
+        if (ImGui::Checkbox("Auto blank after 1 min (PC linked)", &autoDim)) SendSet("autoDim", autoDim ? "true" : "false");
+        ui::InfoTip("GPU-Saving Auto Blank",
+                    "Turns OLED screen black and destroys the phone preview layer after 1 minute of streaming — saves ~5-10% GPU & battery.",
+                    "Never blanks while disconnected/setting up. Tap phone screen to wake.");
+
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        ImGui::Text("PC Webcam Fallback");
+        if (ImGui::BeginCombo("Source", g_webcam.devices.empty() ? "None" : g_webcam.devices[g_webcam.selected].name.c_str())) {
+            for (int i = 0; i < (int)g_webcam.devices.size(); ++i) {
+                if (ImGui::Selectable(g_webcam.devices[i].name.c_str(), i == g_webcam.selected)) g_webcam.Start(i);
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Checkbox("Use PC webcam when phone offline", &g_useWebcamFallback);
+        ImGui::EndTabItem();
+    }
+
+    // ===================== 2. COLOR, HDR/LOG & RETOUCH =====================
+    if (ImGui::BeginTabItem("Color")) {
+        ImGui::BeginDisabled(!linked);
+        static const char* cpIds[] = {"srgb", "hlg", "dv", "log", "log2"};
+        static const char* cpNames[] = {"Standard (sRGB 8-bit)", "HDR (HLG BT.2020 10-bit)", "Dolby Vision 8.4 (10-bit)", "Apple Log (10-bit)", "Apple Log 2 (10-bit)"};
+        std::string curCp = js::Raw(stJson, "colorProfile");
+        int cpIdx = 0;
+        for (int i = 0; i < 5; ++i) if (curCp == cpIds[i]) cpIdx = i;
+        if (ImGui::Combo("Color Profile", &cpIdx, cpNames, 5)) SendSet("colorProfile", std::string("\"") + cpIds[cpIdx] + "\"");
+        ui::InfoTip("Color Profiles",
+                    "HLG / Dolby Vision 8.4 preserve bright HDR highlights. Apple Log / Log 2 capture max dynamic range for DaVinci Resolve / Premiere grading.",
+                    "Requires HEVC Main10 and higher bitrate; raw Log looks flat until graded or LUT'd.",
+                    "Active on phone: iPhone 15 Pro+ for Apple Log, iPhone 17 Pro+ for Apple Log 2.");
+
+        bool rawPass = js::Bool(stJson, "rawPass");
+        if (ImGui::Checkbox("Raw Passthrough (grade elsewhere)", &rawPass)) SendSet("rawPass", rawPass ? "true" : "false");
+        ui::InfoTip("Raw vs Native Grade",
+                    "Raw sends untouched 10-bit HDR/Log straight to PC/editor with zero compression loss from LUTs/filters.",
+                    "Disables phone-side LUTs, retouch, and background blur. Turn off for instant call-ready look.");
+
+        bool tmPhone = js::Bool(stJson, "toneMapLog", true);
+        if (ImGui::Checkbox("iPhone Log -> Rec.709 curve", &tmPhone)) SendSet("toneMapLog", tmPhone ? "true" : "false");
+
+        ImGui::SeparatorText("Phone Image & Background");
+        float bri = js::Float(stJson, "bright", 0), con = js::Float(stJson, "contrast", 1);
+        float sat = js::Float(stJson, "sat", 1), shp = js::Float(stJson, "sharp", 0), vig = js::Float(stJson, "vignette", 0);
+        if (ImGui::SliderFloat("Brightness", &bri, -0.5f, 0.5f)) SendSet("bright", std::to_string(bri));
+        if (ImGui::SliderFloat("Contrast", &con, 0.5f, 1.8f)) SendSet("contrast", std::to_string(con));
+        if (ImGui::SliderFloat("Saturation", &sat, 0.0f, 2.0f)) SendSet("sat", std::to_string(sat));
+        if (ImGui::SliderFloat("Sharpness", &shp, 0.0f, 2.0f)) SendSet("sharp", std::to_string(shp));
+        if (ImGui::SliderFloat("Vignette", &vig, 0.0f, 2.0f)) SendSet("vignette", std::to_string(vig));
+
+        ImGui::SeparatorText("Pro Face Retouch (Freq. Separation)");
+        bool rt = js::Bool(stJson, "retouch");
+        if (ImGui::Checkbox("Enable Pro Face Retouch", &rt)) SendSet("retouch", rt ? "true" : "false");
+        ui::InfoTip("Frequency-Separation Retouch",
+                    "Uses Vision face landmarks to smooth ONLY skin while keeping eyes, brows, lashes, lips, teeth & pore micro-texture crisp.",
+                    "Uses extra iPhone GPU; disabled automatically in Lowest Latency or Raw Passthrough modes.");
+        if (rt) {
+            float rs = js::Float(stJson, "retouchSmooth", 0.45f), tx = js::Float(stJson, "retouchTexture", 0.65f);
+            float sh = js::Float(stJson, "retouchShine", 0.35f), ue = js::Float(stJson, "retouchUnderEye", 0.25f);
+            float ec = js::Float(stJson, "retouchEye", 0.35f), tt = js::Float(stJson, "retouchTeeth", 0.25f);
+            if (ImGui::SliderFloat("Skin Smooth", &rs, 0, 1)) SendSet("retouchSmooth", std::to_string(rs));
+            if (ImGui::SliderFloat("Pore Texture Keep", &tx, 0, 1)) SendSet("retouchTexture", std::to_string(tx));
+            if (ImGui::SliderFloat("Oil / Shine Control", &sh, 0, 1)) SendSet("retouchShine", std::to_string(sh));
+            if (ImGui::SliderFloat("Under-Eye Lift", &ue, 0, 1)) SendSet("retouchUnderEye", std::to_string(ue));
+            if (ImGui::SliderFloat("Eye Clarity", &ec, 0, 1)) SendSet("retouchEye", std::to_string(ec));
+            if (ImGui::SliderFloat("Teeth Brighten", &tt, 0, 1)) SendSet("retouchTeeth", std::to_string(tt));
+        }
+
+        ImGui::SeparatorText("Background & Chroma Key");
+        static const char* bgs[] = {"Off", "Blur", "Replace", "Green key", "Blue key"};
+        std::string curBg = js::Raw(stJson, "bg");
+        int bgIdx = 0; for (int i = 0; i < 5; ++i) if (curBg == bgs[i]) bgIdx = i;
+        if (ImGui::Combo("Background", &bgIdx, bgs, 5)) SendSet("bg", std::string("\"") + bgs[bgIdx] + "\"");
+        if (bgIdx == 1) {
+            float bl = js::Float(stJson, "blur", 18);
+            if (ImGui::SliderFloat("Blur radius", &bl, 4, 50)) SendSet("blur", std::to_string(bl));
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SeparatorText("PC-Side Color Grade & .cube LUT");
+        ImGui::Checkbox("PC Grade Enabled", &g_scene.color.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("PC Log -> Rec.709", &g_scene.color.toneMapLog);
+        ui::InfoTip("PC-Side LUT / Grading",
+                    "Let iPhone stream untouched Raw Apple Log while previewing/sending a graded Rec.709 look to Zoom/OBS.",
+                    "Uses CPU per preview frame at high resolution.");
+        if (ImGui::Button("Load .cube LUT...")) {
+            std::string p = PickFileDialog(L"Cube LUT (*.cube)\0*.cube\0All Files\0*.*\0");
+            if (!p.empty()) g_scene.color.lut.LoadCube(p);
+        }
+        if (g_scene.color.lut.size >= 2) {
+            ImGui::SameLine();
+            if (ImGui::Button("Clear LUT")) g_scene.color.lut.Clear();
+            ImGui::TextDisabled("Active LUT: %s (%d³)", g_scene.color.lut.name.c_str(), g_scene.color.lut.size);
+            ImGui::SliderFloat("LUT Intensity", &g_scene.color.lutIntensity, 0, 1);
+        }
+        if (g_scene.color.enabled) {
+            ImGui::SliderFloat("PC Exposure (EV)", &g_scene.color.exposure, -2, 2);
+            ImGui::SliderFloat("PC Contrast", &g_scene.color.contrast, 0.5f, 1.8f);
+            ImGui::SliderFloat("PC Saturation", &g_scene.color.saturation, 0, 2);
+            ImGui::SliderFloat("PC Warmth", &g_scene.color.warmth, -1, 1);
+            ImGui::SliderFloat("PC Vignette", &g_scene.color.vignette, 0, 1);
+        }
+        ImGui::EndTabItem();
+    }
+
+    // ===================== 3. AUDIO & MIC =====================
+    if (ImGui::BeginTabItem("Audio")) {
+        ImGui::SeparatorText("iPhone Microphone (Blackmagic Controls)");
+        ImGui::BeginDisabled(!linked);
+        bool aEn = js::Bool(stJson, "audioEnabled", true);
+        bool aMt = js::Bool(stJson, "audioMuted");
+        if (ImGui::Checkbox("Stream iPhone Mic", &aEn)) SendSet("audioEnabled", aEn ? "true" : "false");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Mute Mic", &aMt)) SendSet("audioMuted", aMt ? "true" : "false");
+
+        auto mUIDs = js::Arr(js::Raw(stJson, "micUIDs"));
+        auto mNames = js::Arr(js::Raw(stJson, "micNames"));
+        std::string curUID = js::Raw(stJson, "micUID");
+        std::string curMicName = "System Default";
+        for (size_t i = 0; i < mUIDs.size(); ++i) if (mUIDs[i] == curUID && i < mNames.size()) curMicName = mNames[i];
+        if (ImGui::BeginCombo("iPhone Mic", curMicName.c_str())) {
+            if (ImGui::Selectable("System Default", curUID.empty())) SendSet("micUID", "\"\"");
+            for (size_t i = 0; i < mUIDs.size(); ++i) {
+                std::string lbl = i < mNames.size() ? mNames[i] : mUIDs[i];
+                if (ImGui::Selectable(lbl.c_str(), mUIDs[i] == curUID)) SendSet("micUID", "\"" + js::Escape(mUIDs[i]) + "\"");
+            }
+            ImGui::EndCombo();
+        }
+        ui::InfoTip("External & Built-in Mics",
+                    "Pick any built-in mic (Bottom/Front/Back), USB-C/Lightning interface, wireless lav, or Bluetooth mic attached to the iPhone.",
+                    "Bluetooth HFP mics lower sample rate and quality compared to USB-C/built-in mics.");
+
+        auto mSrc = js::Arr(js::Raw(stJson, "micSources"));
+        if (!mSrc.empty()) {
+            std::string cs = js::Raw(stJson, "micSource");
+            if (ImGui::BeginCombo("Capsule", cs.empty() ? "Default" : cs.c_str())) {
+                for (auto& s : mSrc) if (ImGui::Selectable(s.c_str(), s == cs)) SendSet("micSource", "\"" + js::Escape(s) + "\"");
+                ImGui::EndCombo();
+            }
+        }
+        auto mPol = js::Arr(js::Raw(stJson, "micPolars"));
+        if (!mPol.empty()) {
+            std::string cp = js::Raw(stJson, "micPolar");
+            if (ImGui::BeginCombo("Polar Pattern", cp.empty() ? "Default" : cp.c_str())) {
+                for (auto& s : mPol) if (ImGui::Selectable(s.c_str(), s == cp)) SendSet("micPolar", "\"" + js::Escape(s) + "\"");
+                ImGui::EndCombo();
+            }
+        }
+        int rateIdx = js::Int(stJson, "audioRate", 48000) < 46000 ? 0 : 1;
+        static const char* rates[] = {"44.1 kHz", "48 kHz"};
+        if (ImGui::Combo("Sample Rate", &rateIdx, rates, 2)) SendSet("audioRate", rateIdx == 0 ? "44100" : "48000");
+
+        int chIdx = std::clamp(js::Int(stJson, "audioChMode"), 0, 2);
+        static const char* chs[] = {"Mono", "Stereo", "Dual Mono"};
+        if (ImGui::Combo("Channels", &chIdx, chs, 3)) SendSet("audioChMode", std::to_string(chIdx));
+
+        float aGain = js::Float(stJson, "audioGain", 1.0f);
+        if (ImGui::SliderFloat("iPhone Gain", &aGain, 0, 4, "%.2fx")) SendSet("audioGain", std::to_string(aGain));
+        bool hpf = js::Bool(stJson, "audioHPF");
+        if (ImGui::Checkbox("80 Hz High-Pass", &hpf)) SendSet("audioHPF", hpf ? "true" : "false");
+        ImGui::SameLine();
+        bool vi = js::Bool(stJson, "audioVoiceIso");
+        if (ImGui::Checkbox("Voice Isolation", &vi)) SendSet("audioVoiceIso", vi ? "true" : "false");
+        ImGui::EndDisabled();
+
+        ImGui::SeparatorText("Live VU Meters");
+        DrawVuMeter("L", g_audio.peakL.load());
+        DrawVuMeter("R", g_audio.peakR.load());
+
+        ImGui::SeparatorText("PC Live Listen & Mixer");
+        bool ll = g_audio.liveListen.load();
+        if (ImGui::Checkbox("Live Listen (monitor on PC)", &ll)) g_audio.liveListen.store(ll);
+        ui::InfoTip("Live Listen Monitoring",
+                    "Hear your iPhone microphone live in your headphones (or route to VB-Cable for Zoom/Discord/OBS!).",
+                    "Use headphones to prevent speaker feedback loops.");
+        if (!g_audio.outputs.empty() && ImGui::BeginCombo("Output Device", g_audio.outputs[g_audio.selectedOutput].name.c_str())) {
+            for (int i = 0; i < (int)g_audio.outputs.size(); ++i) {
+                if (ImGui::Selectable(g_audio.outputs[i].name.c_str(), i == g_audio.selectedOutput)) {
+                    g_audio.selectedOutput = i; g_audio.RestartDevices();
                 }
-                SetWindowSubclass(c, ComboSubProc, 1, 0);
-            } else if (!_wcsicmp(cls, L"Button")) {
-                LONG_PTR style = GetWindowLongPtrW(c, GWL_STYLE);
-                if ((style & BS_TYPEMASK) == BS_OWNERDRAW) {
-                    SetWindowSubclass(c, ButtonHoverSubProc, 1, 0);
-                } else {
-                    SetWindowSubclass(c, CheckSubProc, 1, 0);
+            }
+            ImGui::EndCombo();
+        }
+        float mv = g_audio.monitorVol.load();
+        if (ImGui::SliderFloat("Monitor Volume", &mv, 0, 2, "%.2f")) g_audio.monitorVol.store(mv);
+        int bms = g_audio.bufferMs.load();
+        if (ImGui::SliderInt("Listen Buffer (ms)", &bms, 10, 120)) { g_audio.bufferMs.store(bms); g_audio.RestartDevices(); }
+        float pv = g_audio.phoneVol.load();
+        if (ImGui::SliderFloat("Phone Volume", &pv, 0, 2, "%.2f")) g_audio.phoneVol.store(pv);
+        float ng = g_audio.noiseGateDb.load();
+        if (ImGui::SliderFloat("Noise Gate (dB)", &ng, -70, -20, "%.0f dB")) g_audio.noiseGateDb.store(ng);
+
+        bool mpc = g_audio.mixPcMic.load();
+        if (ImGui::Checkbox("Mix PC Microphone", &mpc)) g_audio.mixPcMic.store(mpc);
+        if (mpc && !g_audio.inputs.empty() && ImGui::BeginCombo("PC Mic", g_audio.inputs[g_audio.selectedInput].name.c_str())) {
+            for (int i = 0; i < (int)g_audio.inputs.size(); ++i) {
+                if (ImGui::Selectable(g_audio.inputs[i].name.c_str(), i == g_audio.selectedInput)) g_audio.selectedInput = i;
+            }
+            ImGui::EndCombo();
+        }
+        bool mlp = g_audio.mixLoopback.load();
+        if (ImGui::Checkbox("Mix System Audio (into recordings)", &mlp)) g_audio.mixLoopback.store(mlp);
+        if (ImGui::Button("Refresh Audio Devices")) g_audio.EnumerateDevices();
+        ImGui::EndTabItem();
+    }
+
+    // ===================== 4. SCENES & OVERLAYS (CAMO STUDIO) =====================
+    if (ImGui::BeginTabItem("Scenes")) {
+        ImGui::Checkbox("Privacy Screen Card", &g_scene.privacyCard);
+        if (g_scene.privacyCard) {
+            char tb[128]; strncpy_s(tb, g_scene.privacyTitle.c_str(), _TRUNCATE);
+            if (ImGui::InputText("Message", tb, sizeof(tb))) g_scene.privacyTitle = tb;
+            ImGui::ColorEdit3("BG Color", g_scene.privacyBg);
+        }
+        ImGui::Separator();
+        ImGui::Checkbox("Picture-in-Picture (PC Webcam)", &g_scene.pipEnabled);
+        if (g_scene.pipEnabled) {
+            ImGui::SliderFloat("PIP Size", &g_scene.pipScale, 0.12f, 0.50f);
+            ImGui::SliderFloat("PIP X", &g_scene.pipX, 0.0f, 0.9f);
+            ImGui::SliderFloat("PIP Y", &g_scene.pipY, 0.0f, 0.9f);
+        }
+        ImGui::SeparatorText("Overlays (drag directly on preview!)");
+        if (ImGui::Button("+ Text")) {
+            OverlayItem o; o.kind = OVL_TEXT; o.label = "Text"; o.text = "Hello World"; o.y = 0.08f;
+            g_scene.overlays.push_back(o);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("+ Lower-Third")) {
+            OverlayItem o; o.kind = OVL_LOWER_THIRD; o.label = "Lower-Third"; o.text = "Your Name"; o.subtext = "Creator / Host";
+            g_scene.overlays.push_back(o);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("+ Logo/Image")) {
+            std::string p = PickFileDialog(L"Images (*.png;*.jpg)\0*.png;*.jpg;*.jpeg\0All\0*.*\0");
+            if (!p.empty()) {
+                OverlayItem o; o.kind = OVL_IMAGE; o.label = "Logo"; o.imagePath = p; o.x = 0.78f; o.y = 0.05f; o.scale = 0.7f;
+                g_scene.overlays.push_back(o);
+            }
+        }
+        int removeIdx = -1;
+        for (int i = 0; i < (int)g_scene.overlays.size(); ++i) {
+            auto& o = g_scene.overlays[i];
+            ImGui::PushID(i);
+            if (ImGui::CollapsingHeader(o.label.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Checkbox("Visible", &o.visible);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Delete")) removeIdx = i;
+                if (o.kind != OVL_IMAGE) {
+                    char tb[128]; strncpy_s(tb, o.text.c_str(), _TRUNCATE);
+                    if (ImGui::InputText("Title", tb, sizeof(tb))) o.text = tb;
+                    if (o.kind == OVL_LOWER_THIRD) {
+                        char sb[128]; strncpy_s(sb, o.subtext.c_str(), _TRUNCATE);
+                        if (ImGui::InputText("Subtitle", sb, sizeof(sb))) o.subtext = sb;
+                        ImGui::ColorEdit4("Banner BG", o.bgColor);
+                    }
+                    ImGui::ColorEdit3("Text Color", o.color);
+                }
+                ImGui::SliderFloat("Scale", &o.scale, 0.3f, 2.5f);
+                ImGui::SliderFloat("Opacity", &o.opacity, 0.1f, 1.0f);
+                ImGui::SliderFloat("Pos X", &o.x, 0, 0.95f);
+                ImGui::SliderFloat("Pos Y", &o.y, 0, 0.95f);
+            }
+            ImGui::PopID();
+        }
+        if (removeIdx >= 0) g_scene.overlays.erase(g_scene.overlays.begin() + removeIdx);
+        ImGui::EndTabItem();
+    }
+
+    // ===================== 5. SCOPES & GUIDES (BLACKMAGIC) =====================
+    if (ImGui::BeginTabItem("Scopes")) {
+        ImGui::Checkbox("RGB + Luma Histogram", &g_scopes.showHistogram);
+        ImGui::Checkbox("Waveform Monitor (IRE)", &g_scopes.showWaveform);
+        DrawScopesPanels(g_scopeData, g_scopes);
+        ImGui::SeparatorText("Exposure & Focus Assist (preview only)");
+        ImGui::Checkbox("Focus Peaking", &g_scopes.peakingEnabled);
+        if (g_scopes.peakingEnabled) {
+            static const char* pCols[] = {"Red", "Green", "Blue", "White"};
+            ImGui::Combo("Peaking Color", &g_scopes.peakingColor, pCols, 4);
+            ImGui::SliderFloat("Peaking Sensitivity", &g_scopes.peakingThresh, 12, 90);
+        }
+        ImGui::Checkbox("Zebra Stripes", &g_scopes.zebraEnabled);
+        if (g_scopes.zebraEnabled) ImGui::SliderFloat("Zebra Threshold", &g_scopes.zebraPct, 70, 100, "%.0f%%");
+        ImGui::Checkbox("False Color (IRE Map)", &g_scopes.falseColor);
+        ui::InfoTip("False Color",
+                    "Shows exact exposure levels: Purple=black, Blue=shadows, Green=mid gray, Pink=skin tone, Yellow=bright, Red=clipped.",
+                    "Preview-only assist; never affects virtual camera or recordings.");
+        ImGui::SeparatorText("Guides & Anamorphic");
+        ImGui::Checkbox("Rule of Thirds Grid", &g_scopes.showGrid);
+        ImGui::Checkbox("Crosshair", &g_scopes.showCrosshair);
+        ImGui::Checkbox("Safe Areas (80/90%)", &g_scopes.showSafeArea);
+        ImGui::Checkbox("Timecode", &g_scopes.showTimecode);
+        static const char* guides[] = {"Off", "16:9", "9:16", "2.39:1", "4:3", "1:1"};
+        ImGui::Combo("Frame Guide", &g_scopes.guideAspect, guides, 6);
+        static const float dsVals[] = {1.0f, 1.33f, 1.5f, 1.55f, 2.0f};
+        static const char* dsNames[] = {"1.0x (Off)", "1.33x", "1.5x", "1.55x", "2.0x"};
+        int dsIdx = 0; for (int i = 0; i < 5; ++i) if (fabs(g_scopes.desqueeze - dsVals[i]) < 0.05f) dsIdx = i;
+        if (ImGui::Combo("Anamorphic De-squeeze", &dsIdx, dsNames, 5)) g_scopes.desqueeze = dsVals[dsIdx];
+        ImGui::EndTabItem();
+    }
+
+    // ===================== 6. RECORD, STREAM & CONNECT =====================
+    if (ImGui::BeginTabItem("Record")) {
+        ImGui::SeparatorText("Local PC Recording (MP4 H.264 + AAC)");
+        if (!g_rec.recording.load()) {
+            if (ImGui::Button("Start PC Recording", ImVec2(-1, 32))) g_rec.StartRecording(g_recordDir, curW, curH, 30, 18);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.16f, 0.16f, 1.0f));
+            if (ImGui::Button("Stop PC Recording", ImVec2(-1, 32))) g_rec.StopRecording();
+            ImGui::PopStyleColor();
+            ImGui::TextColored(ImVec4(1, 0.35f, 0.35f, 1), "REC %.1fs", g_rec.ElapsedSec());
+        }
+        if (ImGui::Button("Save PNG Snapshot", ImVec2(-1, 28))) {
+            std::string p;
+            if (StudioRecorder::SaveSnapshotPng(curFrame, curW, curH, g_recordDir, p)) g_rec.lastStatus = "Snapshot: " + p;
+        }
+        if (!g_rec.lastStatus.empty()) ImGui::TextWrapped("%s", g_rec.lastStatus.c_str());
+
+        ImGui::SeparatorText("iPhone Local Recording (.mov / Log / DV)");
+        ImGui::BeginDisabled(!linked);
+        bool iRec = js::Bool(stJson, "localRec");
+        if (ImGui::Button(iRec ? "Stop iPhone Record" : "Start iPhone Record", ImVec2(-1, 28))) {
+            SendToPhone(iRec ? "{\"cmd\":\"record\",\"value\":false}" : "{\"cmd\":\"record\",\"value\":true}");
+        }
+        ImGui::EndDisabled();
+        std::string iNote = js::Raw(stJson, "localRecNote");
+        if (!iNote.empty()) ImGui::TextDisabled("%s", iNote.c_str());
+
+        ImGui::SeparatorText("RTMP Live Stream (via ffmpeg on PATH)");
+        ImGui::InputText("RTMP URL", g_rtmpUrl, sizeof(g_rtmpUrl));
+        ImGui::InputText("Stream Key", g_rtmpKey, sizeof(g_rtmpKey), ImGuiInputTextFlags_Password);
+        if (!g_rec.rtmpActive.load()) {
+            if (ImGui::Button("Go Live (RTMP)", ImVec2(-1, 28))) g_rec.StartRtmp(g_rtmpUrl, g_rtmpKey, curW, curH, 30, 4500);
+        } else {
+            if (ImGui::Button("Stop RTMP", ImVec2(-1, 28))) g_rec.StopRtmp();
+        }
+
+        ImGui::SeparatorText("Manual Wi-Fi Connection & Log");
+        ImGui::InputText("Phone IP", g_ipBuf, sizeof(g_ipBuf));
+        if (ImGui::Button("Connect Wi-Fi IP")) {
+            std::string ip = g_ipBuf;
+            while (!ip.empty() && isspace((unsigned char)ip.front())) ip.erase(ip.begin());
+            while (!ip.empty() && isspace((unsigned char)ip.back())) ip.pop_back();
+            std::lock_guard<std::mutex> lk(g_mutex);
+            g_wifiHost = ip; g_wifiRequested = !ip.empty();
+        }
+        ImGui::BeginChild("LogBox", ImVec2(-1, 140), true);
+        {
+            std::lock_guard<std::mutex> lk(g_mutex);
+            for (const auto& l : g_log) ImGui::TextUnformatted(l.c_str());
+        }
+        ImGui::EndChild();
+        ImGui::EndTabItem();
+    }
+
+    // ===================== 7. PRESETS =====================
+    if (ImGui::BeginTabItem("Presets")) {
+        ImGui::SeparatorText("Factory Studio Presets");
+        auto applyBatch = [](const std::vector<std::pair<const char*, const char*>>& kvs) {
+            for (auto& kv : kvs) SendSet(kv.first, kv.second);
+        };
+        if (ImGui::Button("Lowest Latency Call", ImVec2(-1, 26)))
+            applyBatch({{"lowestLatency","true"},{"colorProfile","\"srgb\""},{"stab","0"},{"crop","0"},{"cinematic","false"},{"retouch","false"}});
+        if (ImGui::Button("Cinematic f/2.0 Look", ImVec2(-1, 26)))
+            applyBatch({{"lowestLatency","false"},{"cinematic","true"},{"aperture","2.0"},{"colorProfile","\"srgb\""},{"rawPass","false"}});
+        if (ImGui::Button("Apple Log 2 Raw (Resolve)", ImVec2(-1, 26)))
+            applyBatch({{"lowestLatency","false"},{"cinematic","false"},{"colorProfile","\"log2\""},{"rawPass","true"},{"codec","\"HEVC\""}});
+        if (ImGui::Button("Portrait Retouch Studio", ImVec2(-1, 26)))
+            applyBatch({{"lowestLatency","false"},{"rawPass","false"},{"retouch","true"},{"retouchSmooth","0.45"},{"retouchTexture","0.7"},{"retouchEye","0.35"}});
+        if (ImGui::Button("9:16 Vertical Creator", ImVec2(-1, 26)))
+            applyBatch({{"lens","\"Front\""},{"crop","1"},{"angle","0"},{"cinematic","false"}});
+        if (ImGui::Button("Reset All Defaults", ImVec2(-1, 28))) SendToPhone("{\"cmd\":\"reset\"}");
+
+        ImGui::SeparatorText("Saved User Presets");
+        ImGui::InputText("Preset Name", g_presetName, sizeof(g_presetName));
+        if (ImGui::Button("Save Current State as Preset", ImVec2(-1, 26)) && linked) {
+            g_presets.push_back({ g_presetName, stJson });
+            SaveUserPresets(g_presets);
+        }
+        int delP = -1;
+        for (int i = 0; i < (int)g_presets.size(); ++i) {
+            ImGui::PushID(i);
+            if (ImGui::Button(g_presets[i].name.c_str(), ImVec2(-60, 24)) && linked) {
+                const auto& j = g_presets[i].json;
+                for (const char* k : {"colorProfile","rawPass","lens","cinematic","crop","angle","mirror","stab","zoom","ev","retouch","retouchSmooth","retouchTexture","bright","contrast","sat","sharp"}) {
+                    std::string v = js::Raw(j, k);
+                    if (v.empty()) continue;
+                    bool isStr = (std::string(k) == "colorProfile" || std::string(k) == "lens");
+                    SendSet(k, isStr ? ("\"" + v + "\"") : v);
                 }
             }
-            return TRUE;
-        };
-        EnumChildWindows(g_panel, hookPanelChild, 0);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Del")) delP = i;
+            ImGui::PopID();
+        }
+        if (delP >= 0) { g_presets.erase(g_presets.begin() + delP); SaveUserPresets(g_presets); }
+        ImGui::EndTabItem();
+    }
 
-        Layout(hwnd);
-        SetTimer(hwnd, 1, 66, nullptr);
-        return 0;
-    }
-    case WM_DRAWITEM: {
-        auto* dis = (DRAWITEMSTRUCT*)lp;
-        if (dis->CtlType == ODT_BUTTON) { DrawDarkButton(dis); return TRUE; }
-        if (dis->CtlType == ODT_COMBOBOX) { DrawDarkComboItem(dis); return TRUE; }
-        break;
-    }
-    case WM_SIZE:
-        if (g_panel && wp != SIZE_MINIMIZED) Layout(hwnd);
-        return 0;
-    case WM_GETMINMAXINFO: {
-        auto* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize.x = S(1000); mm->ptMinTrackSize.y = S(640);
-        return 0;
-    }
-    case WM_ERASEBKGND: {
-        RECT r; GetClientRect(hwnd, &r);
-        FillRect((HDC)wp, &r, g_bgBrush);
-        return 1;
-    }
-    case WM_CTLCOLOREDIT: {
-        HDC dc = (HDC)wp;
-        SetBkColor(dc, kEditBg);
-        SetTextColor(dc, kText);
-        return (LRESULT)g_editBrush;
-    }
-    case WM_CTLCOLORLISTBOX: {
-        HDC dc = (HDC)wp;
-        SetBkColor(dc, kPopup);
-        SetTextColor(dc, kText);
-        return (LRESULT)g_popupBrush;
-    }
-    case WM_CTLCOLORSTATIC: {
-        HDC dc = (HDC)wp;
-        if ((HWND)lp == g_logEdit) {
-            SetBkColor(dc, kEditBg);
-            SetTextColor(dc, kText);
-            return (LRESULT)g_editBrush;
-        }
-        SetBkColor(dc, kBg);
-        SetTextColor(dc, (HWND)lp == g_title ? kHeading : kText);
-        return (LRESULT)g_bgBrush;
-    }
-    case WM_COMMAND:
-        if (LOWORD(wp) == ID_CONNECT) {
-            wchar_t buf[128] = {};
-            GetWindowTextW(g_ipEdit, buf, 128);
-            std::wstring w(buf);
-            while (!w.empty() && iswspace(w.front())) w.erase(w.begin());
-            while (!w.empty() && iswspace(w.back())) w.pop_back();
-            {
-                std::lock_guard<std::mutex> lk(g_mutex);
-                g_wifiHost = ctl::WideToUtf8(w);
-            }
-            g_wifiRequested = !w.empty();
-            if (!w.empty()) {
-                SetStatus(L"Connecting to manual IP " + w + L"...");
-            }
-        } else if (LOWORD(wp) >= ctl::kZoomBase && LOWORD(wp) <= ctl::kResetId) {
-            ctl::OnButton(LOWORD(wp));
-        } else if (LOWORD(wp) >= ctl::kBaseId && LOWORD(wp) < ctl::kZoomBase) {
-            ctl::OnCommand(LOWORD(wp), HIWORD(wp));
-        }
-        return 0;
-    case WM_HSCROLL:
-        ctl::OnScroll((HWND)lp, LOWORD(wp));
-        return 0;
-    case WM_LINK:
-        ctl::SetEnabled(wp != 0);
-        if (!wp) SetWindowTextW(g_phoneStatus, L"");
-        return 0;
-    case WM_STATE: {
-        std::string j;
-        { std::lock_guard<std::mutex> lk(g_mutex); j = g_stateJson; }
-        ctl::Update(j);
-        g_angle.store(atoi(ctl::Raw(j, "angle").c_str()) & 3);
-        g_mirror.store(ctl::Raw(j, "mirror") == "true");
-        std::string nt = ctl::Raw(j, "note");
-        std::wstring w = L"Phone: " + ctl::Utf8ToWide(ctl::Raw(j, "status"));
-        w += L"\r\ncapture " + ctl::Utf8ToWide(ctl::Raw(j, "capFps")) +
-             L" fps, encode " + ctl::Utf8ToWide(ctl::Raw(j, "encFps")) +
-             L" fps, dropped " + ctl::Utf8ToWide(ctl::Raw(j, "dropped")) +
-             L"/s, stream " + ctl::Utf8ToWide(ctl::Raw(j, "encW")) + L"x" + ctl::Utf8ToWide(ctl::Raw(j, "encH")) +
-             L"  |  stab: " + ctl::Utf8ToWide(ctl::Raw(j, "stabActive")) +
-             L"  |  HDR " + (ctl::Raw(j, "hdrActive") == "true" ? L"on" : L"off") +
-             L", low-light " + (ctl::Raw(j, "lowLightActive") == "true" ? L"active" : L"idle");
-        if (!nt.empty()) w += L"\r\nNOTE: " + ctl::Utf8ToWide(nt);
-        SetWindowTextW(g_phoneStatus, w.c_str());
-        return 0;
-    }
-    case WM_LBUTTONDOWN: {
-        int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
-        std::vector<uint32_t> px; int pw = 0, ph = 0;
-        const int PW = g_pv.right - g_pv.left, PH = g_pv.bottom - g_pv.top;
-        if (g_sock.load() != INVALID_SOCKET && g_bridge.GetPreview(px, pw, ph) && pw > 0 && ph > 0) {
-            double sc = std::min((double)PW / pw, (double)PH / ph);
-            double dw = pw * sc, dh = ph * sc, ox = g_pv.left + (PW - dw) / 2, oy = g_pv.top + (PH - dh) / 2;
-            double x = (mx - ox) / dw, y = (my - oy) / dh;
-            if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
-                if (g_mirror.load()) x = 1 - x;
-                double u = x, v = y;
-                int ang = g_angle.load();
-                if (ang == 1) { x = v; y = 1 - u; }
-                else if (ang == 2) { x = 1 - u; y = 1 - v; }
-                else if (ang == 3) { x = 1 - v; y = u; }
-                char b[128]; snprintf(b, sizeof(b), "{\"cmd\":\"focus\",\"x\":%.4f,\"y\":%.4f}", x, y);
-                SendToPhone(b);
-            }
-        }
-        return 0;
-    }
-    case WM_STATUS: {
-        std::wstring t, all;
-        { std::lock_guard<std::mutex> lk(g_mutex); t = g_statusText; for (auto& l : g_log) all += l + L"\r\n"; }
-        SetWindowTextW(g_status, t.c_str());
-        SetWindowTextW(g_logEdit, all.c_str());
-        SendMessage(g_logEdit, EM_LINESCROLL, 0, 100000);
-        return 0;
-    }
-    case WM_TIMER: {
-        static DWORD t0 = GetTickCount(); static uint64_t p0 = 0, b0 = 0, d0 = 0, s0 = 0;
-        DWORD now = GetTickCount();
-        if (now - t0 >= 1000) {
-            double dt = (now - t0) / 1000.0;
-            uint64_t p = g_rxPackets, b = g_rxBytes, d = g_decoded, s = g_bridge.Sent();
-            uint64_t dn = g_decodeN.exchange(0), du = g_decodeUs.exchange(0);
-            wchar_t buf[320];
-            swprintf(buf, 320, L"PC: receive %.0f fps  %.1f Mbps  |  decode %.0f fps (%.1f ms/frame)  |  virtual cam %.0f fps  |  %s",
-                     (p - p0) / dt, (b - b0) * 8.0 / dt / 1e6, (d - d0) / dt, dn ? du / 1000.0 / dn : 0.0, (s - s0) / dt,
-                     g_sock.load() != INVALID_SOCKET ? L"linked" : L"no phone");
-            SetWindowTextW(g_stats, buf);
-            p0 = p; b0 = b; d0 = d; s0 = s; t0 = now;
-        }
-        InvalidateRect(hwnd, &g_pv, FALSE);
-        return 0;
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
-        DrawEditFrame(dc, g_ipEdit, hwnd);
-        DrawEditFrame(dc, g_logEdit, hwnd);
-        const int PW = g_pv.right - g_pv.left, PH = g_pv.bottom - g_pv.top;
-        if (PW > 0 && PH > 0) {
-            std::vector<uint32_t> px; int pw = 0, ph = 0;
-            HDC mem = CreateCompatibleDC(dc);
-            HBITMAP bmp = CreateCompatibleBitmap(dc, PW, PH);
-            HGDIOBJ old = SelectObject(mem, bmp);
-            RECT area{ 0, 0, PW, PH };
-            FillRect(mem, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
-            if (g_bridge.GetPreview(px, pw, ph)) {
-                double sc = std::min((double)PW / pw, (double)PH / ph);
-                int dw = (int)(pw * sc), dh = (int)(ph * sc);
-                BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB };
-                SetStretchBltMode(mem, HALFTONE);
-                StretchDIBits(mem, (PW - dw) / 2, (PH - dh) / 2, dw, dh, 0, 0, pw, ph, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
-            }
-            BitBlt(dc, g_pv.left, g_pv.top, PW, PH, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
-        }
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    case WM_DESTROY: {
-        g_run = false;
-        SOCKET s = g_sock.exchange(INVALID_SOCKET);
-        if (s != INVALID_SOCKET) { shutdown(s, SD_BOTH); closesocket(s); }
-        for (HBRUSH b : { g_bgBrush, g_panelBrush, g_editBrush, g_ctrlBrush, g_popupBrush, g_borderBrush, g_trackBrush })
-            if (b) DeleteObject(b);
-        for (HFONT f : { g_font, g_fontBold, g_fontTitle, g_fontMono })
-            if (f) DeleteObject(f);
-        PostQuitMessage(0);
-        return 0;
-    }
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    ImGui::EndTabBar();
 }
 
 }  // namespace
@@ -1000,39 +982,244 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
     MFStartup(MF_VERSION);
-    InitAppDarkMode();
+
+    wchar_t docs[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYVIDEO, nullptr, 0, docs)))
+        g_recordDir = js::WideToUtf8(std::wstring(docs) + L"\\CloudeCam");
+    else
+        g_recordDir = "CloudeCam_Recordings";
+    g_presets = LoadUserPresets();
 
     const bool softcamShipped = GetFileAttributesW((ExeDir() + L"\\softcam.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
-    if ((!IsRegistered() || (softcamShipped && !SoftcamOut::Installed())) && !InstallCameraDriver())
-        MessageBoxW(nullptr, L"Could not register the CloudeCam camera (admin approval is required once).", L"CloudeCam", MB_ICONWARNING);
+    if ((!IsRegistered() || (softcamShipped && !SoftcamOut::Installed())) && !InstallCameraDriver()) {
+        MessageBoxW(nullptr, L"Could not register Cloude Camera (admin approval is required once).", L"CloudeCam Studio", MB_ICONWARNING);
+    }
 
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"CloudeCamWnd";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = nullptr;
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    RegisterClassW(&wc);
-    WNDCLASSW pc{};
-    pc.lpfnWndProc = PanelProc; pc.hInstance = inst; pc.lpszClassName = L"CloudeCamPanel";
-    pc.hCursor = LoadCursor(nullptr, IDC_ARROW); pc.hbrBackground = nullptr;
-    RegisterClassW(&pc);
+    WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"CloudeCamStudio", nullptr };
+    RegisterClassExW(&wc);
+    g_hwnd = CreateWindowW(wc.lpszClassName, L"CloudeCam Studio — iPhone Pro Camera",
+                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1460, 880, nullptr, nullptr, inst, nullptr);
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(g_hwnd, 19, &dark, sizeof(dark));
+    COLORREF cap = RGB(15, 15, 20), capTxt = RGB(242, 242, 246);
+    DwmSetWindowAttribute(g_hwnd, 35, &cap, sizeof(cap));
+    DwmSetWindowAttribute(g_hwnd, 36, &capTxt, sizeof(capTxt));
 
-    g_sc = GetDpiForSystem() / 96.0;
-    g_hwnd = CreateWindowW(L"CloudeCamWnd", L"CloudeCam - iPhone camera", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                           CW_USEDEFAULT, CW_USEDEFAULT, S(1420), S(860), nullptr, nullptr, inst, nullptr);
-    ShowWindow(g_hwnd, show);
+    if (!InitD3D(g_hwnd)) return 1;
+    ShowWindow(g_hwnd, show); UpdateWindow(g_hwnd);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ApplyCamoStudioTheme();
+    ImGui_ImplWin32_Init(g_hwnd);
+    ImGui_ImplDX11_Init(g_d3d.Get(), g_ctx.Get());
 
     g_bridge.Start();
     if (SoftcamOut::Installed()) g_softcam.Start(&g_bridge);
-    if (!StartVirtualCamera()) SetStatus(L"Virtual camera failed to start (needs Windows 11 and the registered DLL)");
+    if (!StartVirtualCamera()) SetStatus(L"Virtual camera failed to start (needs Windows 11 + registered DLL)");
+    g_webcam.Enumerate();
+    g_audio.onMixedAudio = [](const int16_t* st, size_t frames) { g_rec.PushAudioPCM16(st, frames); };
+    g_audio.Start();
     std::thread net(NetworkThread);
 
-    MSG m;
-    while (GetMessage(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessage(&m); }
+    std::vector<uint32_t> framePx, assistPx, pipPx;
+    int fw = 0, fh = 0, pipW = 0, pipH = 0;
+    auto tStats = std::chrono::steady_clock::now();
+    uint64_t p0 = 0, b0 = 0, d0 = 0, s0 = 0;
+    int scopeTick = 0;
+
+    MSG msg{};
+    while (msg.message != WM_QUIT) {
+        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg); DispatchMessage(&msg);
+            if (msg.message == WM_QUIT) break;
+        }
+        if (msg.message == WM_QUIT) break;
+
+        // Telemetry @ 1Hz
+        auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - tStats).count();
+        if (dt >= 1.0) {
+            uint64_t p = g_rxPackets, b = g_rxBytes, d = g_decoded, s = g_bridge.Sent();
+            uint64_t dn = g_decodeN.exchange(0), du = g_decodeUs.exchange(0);
+            g_rxFps = (p - p0) / dt; g_rxMbps = (b - b0) * 8.0 / dt / 1e6;
+            g_decFps = (d - d0) / dt; g_decMs = dn ? (du / 1000.0 / dn) : 0.0;
+            g_vcamFps = (s - s0) / dt;
+            p0 = p; b0 = b; d0 = d; s0 = s; tStats = now;
+        }
+
+        std::string stJson, statusUtf8;
+        { std::lock_guard<std::mutex> lk(g_mutex); stJson = g_stateJson; statusUtf8 = js::WideToUtf8(g_statusText); }
+        bool linked = g_linked.load();
+
+        // Pull video frame (phone -> or PC webcam fallback)
+        bool gotFrame = false;
+        if (linked && g_bridge.GetPreview(framePx, fw, fh)) {
+            gotFrame = true;
+        } else if (g_useWebcamFallback && g_webcam.selected > 0 && g_webcam.GetFrame(framePx, fw, fh)) {
+            gotFrame = true;
+        }
+        if (gotFrame) {
+            if (g_scene.pipEnabled && g_webcam.selected > 0) g_webcam.GetFrame(pipPx, pipW, pipH);
+            bool composed = g_scene.NeedsCompose();
+            if (composed) {
+                g_scene.Apply(framePx, fw, fh, pipPx.empty() ? nullptr : pipPx.data(), pipW, pipH);
+                // Push composed scene to virtual camera when overlays/privacy/PC-grade/fallback are active
+                g_bridge.PushBGRA(framePx.data(), (uint32_t)fw, (uint32_t)fh,
+                                  std::chrono::duration_cast<std::chrono::microseconds>(now - g_appStart).count());
+            }
+            if (g_rec.recording.load() || g_rec.rtmpActive.load()) g_rec.PushVideoBGRA(framePx.data(), fw, fh);
+            if ((g_scopes.showHistogram || g_scopes.showWaveform) && (++scopeTick % 3 == 0)) {
+                g_scopeData.Compute(framePx.data(), fw, fh);
+            }
+            if (g_scopes.falseColor || g_scopes.zebraEnabled || g_scopes.peakingEnabled) {
+                assistPx.resize((size_t)fw * fh);
+                ApplyPreviewAssist(framePx.data(), assistPx.data(), fw, fh, g_scopes);
+                UploadPreviewTexture(assistPx.data(), fw, fh);
+            } else {
+                UploadPreviewTexture(framePx.data(), fw, fh);
+            }
+        }
+
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->Pos);
+        ImGui::SetNextWindowSize(vp->Size);
+        ImGui::Begin("Root", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings);
+
+        // ---- TOP STUDIO BAR ----
+        ImGui::BeginChild("TopBar", ImVec2(0, 46), true);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImVec4(1, 1, 1, 1), "CloudeCam Studio");
+        ImGui::SameLine(0, 14);
+        ImGui::TextColored(linked ? ImVec4(0.35f, 0.90f, 0.50f, 1) : ImVec4(0.98f, 0.65f, 0.25f, 1),
+                           linked ? "● LIVE" : "● SEARCHING");
+        ImGui::SameLine(0, 12);
+        ImGui::TextDisabled("%.0f fps | %.1f Mbps | %.1f ms | vCam %.0f fps", g_rxFps, g_rxMbps, g_decMs, g_vcamFps);
+        ImGui::SameLine(std::max(10.0f, ImGui::GetContentRegionAvail().x - 210.0f));
+        if (ImGui::Button("Snap")) {
+            std::string p;
+            if (StudioRecorder::SaveSnapshotPng(framePx, fw, fh, g_recordDir, p)) g_rec.lastStatus = "Snapshot: " + p;
+        }
+        ImGui::SameLine();
+        bool isRec = g_rec.recording.load();
+        if (isRec) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.15f, 0.15f, 1));
+        if (ImGui::Button(isRec ? "STOP" : "REC")) {
+            if (isRec) g_rec.StopRecording(); else g_rec.StartRecording(g_recordDir, fw & ~1, fh & ~1, 30, 18);
+        }
+        if (isRec) ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::Button("Privacy")) g_scene.privacyCard = !g_scene.privacyCard;
+        ImGui::EndChild();
+
+        // ---- MAIN SPLIT: PREVIEW CANVAS | INSPECTOR ----
+        const float inspW = 400.0f;
+        float availW = ImGui::GetContentRegionAvail().x;
+        float availH = ImGui::GetContentRegionAvail().y - 36.0f;
+
+        ImGui::BeginChild("CanvasPane", ImVec2(availW - inspW - 8, availH), true, ImGuiWindowFlags_NoScrollbar);
+        ImVec2 cPos = ImGui::GetCursorScreenPos();
+        ImVec2 cSz = ImGui::GetContentRegionAvail();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(cPos, ImVec2(cPos.x + cSz.x, cPos.y + cSz.y), IM_COL32(6, 6, 8, 255));
+        if (g_pvSrv && g_pvTexW > 0 && g_pvTexH > 0) {
+            float dispW = g_pvTexW * g_scopes.desqueeze;
+            float dispH = (float)g_pvTexH;
+            float sc = std::min(cSz.x / dispW, cSz.y / dispH);
+            float dw = dispW * sc, dh = dispH * sc;
+            ImVec2 p0(cPos.x + (cSz.x - dw) * 0.5f, cPos.y + (cSz.y - dh) * 0.5f);
+            ImVec2 p1(p0.x + dw, p0.y + dh);
+            dl->AddImage((ImTextureID)(uintptr_t)g_pvSrv.Get(), p0, p1);
+            double elapsed = std::chrono::duration<double>(now - g_appStart).count();
+            DrawGuidesOverPreview(dl, p0, p1, g_scopes, elapsed);
+
+            // Mouse interactions: drag overlay/PIP or click-to-focus!
+            ImGui::SetCursorScreenPos(p0);
+            ImGui::InvisibleButton("PreviewHit", ImVec2(dw, dh));
+            ImVec2 mp = ImGui::GetIO().MousePos;
+            float nx = (mp.x - p0.x) / std::max(1.0f, dw);
+            float ny = (mp.y - p0.y) / std::max(1.0f, dh);
+            if (ImGui::IsItemActivated()) {
+                g_dragOverlayIdx = -1; g_draggingPip = false;
+                for (int i = (int)g_scene.overlays.size() - 1; i >= 0; --i) {
+                    auto& o = g_scene.overlays[i];
+                    if (!o.visible || o.cw <= 0) continue;
+                    float ow = (float)o.cw / std::max(1, g_pvTexW), oh = (float)o.ch / std::max(1, g_pvTexH);
+                    if (nx >= o.x && nx <= o.x + ow && ny >= o.y && ny <= o.y + oh) {
+                        g_dragOverlayIdx = i; g_dragOffset = ImVec2(nx - o.x, ny - o.y); break;
+                    }
+                }
+                if (g_dragOverlayIdx < 0 && g_scene.pipEnabled && nx >= g_scene.pipX && nx <= g_scene.pipX + g_scene.pipScale && ny >= g_scene.pipY) {
+                    g_draggingPip = true; g_dragOffset = ImVec2(nx - g_scene.pipX, ny - g_scene.pipY);
+                }
+                if (g_dragOverlayIdx < 0 && !g_draggingPip && linked) {
+                    float x = nx, y = ny;
+                    if (js::Bool(stJson, "mirror")) x = 1.0f - x;
+                    // Use effAngle from phone's RotationCoordinator so tap-to-focus always matches!
+                    int ang = js::Int(stJson, "effAngle", 0) & 3;
+                    float u = x, v = y;
+                    if (ang == 1) { x = v; y = 1.0f - u; }
+                    else if (ang == 2) { x = 1.0f - u; y = 1.0f - v; }
+                    else if (ang == 3) { x = 1.0f - v; y = u; }
+                    char b[128]; snprintf(b, sizeof(b), "{\"cmd\":\"focus\",\"x\":%.4f,\"y\":%.4f}", x, y);
+                    SendToPhone(b);
+                }
+            }
+            if (ImGui::IsMouseDragging(0)) {
+                if (g_dragOverlayIdx >= 0 && g_dragOverlayIdx < (int)g_scene.overlays.size()) {
+                    auto& o = g_scene.overlays[g_dragOverlayIdx];
+                    o.x = std::clamp(nx - g_dragOffset.x, 0.0f, 0.95f);
+                    o.y = std::clamp(ny - g_dragOffset.y, 0.0f, 0.95f);
+                } else if (g_draggingPip) {
+                    g_scene.pipX = std::clamp(nx - g_dragOffset.x, 0.0f, 0.90f);
+                    g_scene.pipY = std::clamp(ny - g_dragOffset.y, 0.0f, 0.90f);
+                }
+            }
+            if (ImGui::IsMouseReleased(0)) { g_dragOverlayIdx = -1; g_draggingPip = false; }
+        } else {
+            const char* waitMsg = "Open CloudeCam on your iPhone (USB or same Wi-Fi), or pick a PC webcam fallback";
+            ImVec2 ts = ImGui::CalcTextSize(waitMsg);
+            dl->AddText(ImVec2(cPos.x + (cSz.x - ts.x) * 0.5f, cPos.y + (cSz.y - ts.y) * 0.5f), IM_COL32(160, 160, 178, 255), waitMsg);
+        }
+        ImGui::EndChild();
+
+        ImGui::SameLine();
+        ImGui::BeginChild("InspectorPane", ImVec2(inspW, availH), true);
+        DrawInspector(stJson, linked, framePx, fw, fh);
+        ImGui::EndChild();
+
+        // ---- BOTTOM STATUS BAR ----
+        ImGui::BeginChild("BottomBar", ImVec2(0, 28), true, ImGuiWindowFlags_NoScrollbar);
+        std::string note = js::Raw(stJson, "note");
+        ImGui::TextDisabled("%s   %s", statusUtf8.c_str(), note.empty() ? "" : ("|  " + note).c_str());
+        ImGui::EndChild();
+
+        ImGui::End();
+        ImGui::Render();
+
+        const float clearCol[4] = {0.06f, 0.06f, 0.08f, 1.0f};
+        g_ctx->OMSetRenderTargets(1, g_rtv.GetAddressOf(), nullptr);
+        g_ctx->ClearRenderTargetView(g_rtv.Get(), clearCol);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        g_swap->Present(1, 0);
+    }
 
     g_run = false;
+    g_rec.StopRecording(); g_rec.StopRtmp();
+    g_webcam.Stop();
+    g_audio.Stop();
     if (g_vcam) { g_vcam->Remove(); g_vcam.Reset(); }
     g_softcam.Stop();
     g_bridge.Stop();
     if (net.joinable()) net.join();
+
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    g_pvSrv.Reset(); g_pvTex.Reset(); g_rtv.Reset(); g_swap.Reset(); g_ctx.Reset(); g_d3d.Reset();
     return 0;
 }

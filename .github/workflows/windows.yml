@@ -12,11 +12,11 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: microsoft/setup-msbuild@v2
+      - uses: microsoft/setup-msbuild@v3
 
-      - name: Build Softcam (DirectShow virtual camera so OBS can see the phone)
+      - name: Build Softcam (DirectShow virtual camera for OBS)
         continue-on-error: true
         shell: pwsh
         run: |
@@ -25,7 +25,8 @@ jobs:
             $t = [IO.File]::ReadAllText($_.FullName)
             if ($t.Contains('DirectShow Softcam')) { [IO.File]::WriteAllText($_.FullName, $t.Replace('DirectShow Softcam','Cloude Camera (OBS)')) }
           }
-          msbuild softcam-src/softcam.sln /p:Configuration=Release /p:Platform=x64 /m
+          $proj = Get-ChildItem softcam-src -Recurse -Filter softcam.vcxproj | Select-Object -First 1
+          msbuild $proj.FullName /p:Configuration=Release /p:Platform=x64 /m
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item (Get-ChildItem softcam-src -Recurse -Filter softcam.dll | Select-Object -First 1).FullName dist/softcam.dll
 
@@ -43,7 +44,7 @@ jobs:
           Copy-Item build/Release/cloudecam_vcam.dll dist/
           Compress-Archive -Path dist/* -DestinationPath CloudeCam-windows.zip -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: CloudeCam-windows
           path: |

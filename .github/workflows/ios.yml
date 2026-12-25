@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Show Xcode
         run: |
@@ -20,8 +20,15 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (prebuilt binary)
+        run: |
+          curl -sSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xg
+          chmod +x /tmp/xg/xcodegen/bin/xcodegen
+          sudo mkdir -p /usr/local/bin
+          sudo cp /tmp/xg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo cp -R /tmp/xg/xcodegen/share /usr/local/share || true
+          xcodegen --version
 
       - name: Generate project
         working-directory: ios
@@ -44,7 +51,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/CloudeCam.app Payload/
           zip -qr CloudeCam-unsigned.ipa Payload
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: CloudeCam-unsigned-ipa
           path: ios/CloudeCam-unsigned.ipa

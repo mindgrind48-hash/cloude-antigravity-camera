@@ -5,9 +5,11 @@
 struct PacketHeader { uint8_t type; uint8_t flags; uint16_t reserved; uint32_t length; };
 // followed by width*height*3/2 bytes of tightly packed NV12
 struct VcamFrameHeader { uint32_t magic; uint32_t width; uint32_t height; uint32_t reserved; uint64_t pts; };
+// PT_AUDIO payload header (followed by interleaved int16 PCM samples)
+struct AudioPacketHeader { uint64_t ptsUs; uint32_t sampleRate; uint16_t channels; uint16_t bitsPerSample; };
 #pragma pack(pop)
 
-enum PacketType : uint8_t { PT_HELLO = 1, PT_VIDEO = 2, PT_CONTROL = 3, PT_STATE = 4 };
+enum PacketType : uint8_t { PT_HELLO = 1, PT_VIDEO = 2, PT_CONTROL = 3, PT_STATE = 4, PT_AUDIO = 5 };
 
 constexpr uint16_t kPhonePort = 5586;
 constexpr uint16_t kVcamPort = 5587;          // loopback: app -> virtual camera source

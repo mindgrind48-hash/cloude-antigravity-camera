@@ -3,59 +3,86 @@ import AVFoundation
 import CoreImage
 import Combine
 
-/// Glues camera -> effects -> encoder -> network, and exposes UI state.
+/// Glues CameraController + AudioEngine + EffectsProcessor + VideoEncoder + TransportServer.
 final class StreamEngine: ObservableObject {
     @Published var status = "Starting..."
     @Published var connected = false
 
-    // capture format
+    // Performance & workflow modes
+    @Published var lowestLatency = false {
+        didSet {
+            guard lowestLatency != oldValue else { return }
+            effects.update { $0.lowestLatency = self.lowestLatency }
+            if lowestLatency {
+                stabilization = 0
+                rawPassthrough = false
+            }
+            reconfigure()
+        }
+    }
+    @Published var colorProfile: ColorProfile = .srgb {
+        didSet {
+            guard colorProfile != oldValue else { return }
+            if colorProfile.is10Bit && codec == .h264 {
+                suppress = true; codec = .hevc; suppress = false
+            }
+            updateEffectsColorFlags()
+            reconfigure()
+        }
+    }
+    /// True = send untouched 10-bit Log/HLG/DV for external grading; False = apply native grade/LUT/retouch on phone.
+    @Published var rawPassthrough = false {
+        didSet {
+            guard rawPassthrough != oldValue else { return }
+            updateEffectsColorFlags()
+            reconfigure()
+        }
+    }
+    @Published var toneMapLog = true {
+        didSet { effects.update { $0.toneMapLog = self.toneMapLog && (self.colorProfile == .log || self.colorProfile == .log2) } }
+    }
+
+    // Capture format
     @Published var lens: Lens = .backWide { didSet { if lens != oldValue { lensOrCinematicChanged() } } }
     @Published var cinematic = false { didSet { if cinematic != oldValue { lensOrCinematicChanged() } } }
     @Published var mode = VideoMode(width: 1920, height: 1080) { didSet { if mode != oldValue { modeChanged() } } }
     @Published var fps = 30 { didSet { if fps != oldValue { reconfigure() } } }
     @Published var options: [ModeOption] = []
-    /// Center Stage front camera crop: 0 16:9, 1 9:16, 2 1:1, 3 4:3, 4 3:4 (hardware sensor crop on iPhone 17+, center-crop fallback otherwise).
     @Published var crop = 0 { didSet { if crop != oldValue { camera.setCrop(crop) } } }
-    /// 0 landscape, 1 portrait, 2 landscape flipped, 3 portrait flipped
-    @Published var orientation = 0 { didSet { if orientation != oldValue { camera.setRotation(CGFloat(orientation * 90)) } } }
+    /// 0 = Auto (Horizon via RotationCoordinator), 1 = 0°, 2 = 90°, 3 = 180°, 4 = 270°
+    @Published var orientation = 0 { didSet { if orientation != oldValue { camera.setRotationMode(orientation) } } }
+    @Published var effectiveAngle = 1
     @Published var mirrored = false { didSet { if mirrored != oldValue { reconfigure() } } }
 
-    // encoder
+    // Encoder
     @Published var codec: VideoCodec = .hevc { didSet { if codec != oldValue { reconfigureEncoder() } } }
     @Published var autoBitrate = true { didSet { if autoBitrate != oldValue { reconfigureEncoder() } } }
     @Published var bitrateMbps = 30.0 { didSet { if !autoBitrate && bitrateMbps != oldValue { reconfigureEncoder() } } }
     @Published var effectiveBitrateMbps = 0.0
 
-    // cinematic aperture (software f-number)
+    // Cinematic aperture (default f/2.0!)
     @Published var cinematicActive = false
-    @Published var aperture = 2.8 { didSet { camera.setSimulatedAperture(Float(aperture)) } }
+    @Published var aperture = 2.0 { didSet { camera.setSimulatedAperture(Float(aperture)) } }
     @Published var apertureRange: ClosedRange<Double> = 1.4...16
 
-    // camera controls
+    // Camera controls
     static let stabModes: [(String, AVCaptureVideoStabilizationMode)] = [
         ("Off", .off), ("Low Latency", .lowLatency), ("Standard", .standard), ("Cinematic", .cinematic),
-        ("Cinematic Extended", .cinematicExtended), ("Cinematic Ext. Enhanced", .cinematicExtendedEnhanced),
+        ("Cinematic Extended", .cinematicExtended), ("Cinematic Ext. Enh.", .cinematicExtendedEnhanced),
         ("Preview Optimized", .previewOptimized), ("Auto", .auto)
     ]
-    /// Off by default: every stabilization mode except Off buffers frames and adds latency.
     @Published var stabilization = 0 {
         didSet { camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1) }
     }
     @Published var zoomRange: ClosedRange<Double> = 1...10
     @Published var lowLightBoost = true { didSet { if lowLightBoost != oldValue { camera.setLowLightBoost(lowLightBoost) } } }
-    @Published var videoHDR = false {
-        didSet {
-            if videoHDR != oldValue {
-                camera.setVideoHDR(videoHDR)
-                reconfigure()
-            }
-        }
-    }
     @Published var centerStage = false { didSet { if centerStage != oldValue { camera.setCenterStage(centerStage) } } }
     @Published var zoom = 1.0 { didSet { camera.setZoom(CGFloat(zoom)) } }
     @Published var torchPct = 0.0 { didSet { camera.setTorchLevel(Float(torchPct / 100)) } }
     @Published var lockExposure = false { didSet { if lockExposure != oldValue { applyExposure() } } }
     @Published var lockFocus = false { didSet { if lockFocus != oldValue { applyFocus() } } }
+
+    // Screen blanking (only auto-triggers after 1 min while PC is connected — saves GPU!)
     @Published var dimScreen = false {
         didSet {
             guard dimScreen != oldValue else { return }
@@ -63,25 +90,9 @@ final class StreamEngine: ObservableObject {
             if !dimScreen { lastActivity = CACurrentMediaTime() }
         }
     }
-    /// Blanks screen and removes preview layer after 1 minute of active PC streaming with no touch (saves GPU/power).
-    /// Never blanks while disconnected / setting up the camera.
     @Published var autoDim = true
-    private var lastActivity = CACurrentMediaTime()
-    private var autoDimTimer: Timer?
-    private var statsTimer: Timer?
-    private var savedBrightness: CGFloat = 0.5
-    private var isBrightnessZeroed = false
 
-    func touch() { lastActivity = CACurrentMediaTime() }
-
-    private func startAutoDim() {
-        autoDimTimer?.invalidate()
-        autoDimTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self, self.autoDim, self.connected, !self.dimScreen else { return }
-            if CACurrentMediaTime() - self.lastActivity >= 60 { self.dimScreen = true }
-        }
-    }
-
+    // Manual exposure / focus / WB
     @Published var exposureBias = 0.0 { didSet { camera.setExposureBias(Float(exposureBias)) } }
     @Published var manualExposure = false { didSet { if manualExposure != oldValue { applyExposure() } } }
     @Published var iso = 200.0 { didSet { if manualExposure { applyExposure() } } }
@@ -91,7 +102,7 @@ final class StreamEngine: ObservableObject {
     @Published var manualWB = false { didSet { if manualWB != oldValue { applyWB() } } }
     @Published var kelvin = 5000.0 { didSet { if manualWB { applyWB() } } }
 
-    // effects
+    // Effects & LUT
     @Published var background: BackgroundMode = .none { didSet { effects.update { $0.background = self.background } } }
     @Published var blurRadius = 18.0 { didSet { effects.update { $0.blurRadius = self.blurRadius } } }
     @Published var lutName: String?
@@ -100,8 +111,47 @@ final class StreamEngine: ObservableObject {
     @Published var saturation = 1.0 { didSet { effects.update { $0.saturation = self.saturation } } }
     @Published var contrast = 1.0 { didSet { effects.update { $0.contrast = self.contrast } } }
     @Published var sharpness = 0.0 { didSet { effects.update { $0.sharpness = self.sharpness } } }
+    @Published var vignette = 0.0 { didSet { effects.update { $0.vignette = self.vignette } } }
+
+    // Pro frequency-separation face retouching
+    @Published var retouchEnabled = false { didSet { effects.update { $0.retouchEnabled = self.retouchEnabled } } }
+    @Published var retouchSmooth = 0.45 { didSet { effects.update { $0.retouchSmooth = self.retouchSmooth } } }
+    @Published var retouchTexture = 0.65 { didSet { effects.update { $0.retouchTexture = self.retouchTexture } } }
+    @Published var retouchShine = 0.35 { didSet { effects.update { $0.retouchShine = self.retouchShine } } }
+    @Published var retouchUnderEye = 0.25 { didSet { effects.update { $0.retouchUnderEye = self.retouchUnderEye } } }
+    @Published var retouchEyeClarity = 0.35 { didSet { effects.update { $0.retouchEyeClarity = self.retouchEyeClarity } } }
+    @Published var retouchTeeth = 0.25 { didSet { effects.update { $0.retouchTeeth = self.retouchTeeth } } }
+
+    // Blackmagic monitoring HUD guides (phone overlay only)
+    @Published var showGrid = false
+    @Published var showSafeArea = false
+    @Published var showCrosshair = false
+    @Published var showTimecode = true
+    @Published var guideAspect = 0 // 0 Off, 1 16:9, 2 9:16, 3 2.39:1, 4 4:3, 5 1:1
+
+    // Audio / Microphone (Blackmagic-grade)
+    @Published var audioEnabled = true { didSet { audio.enabled = audioEnabled; audio.applySettings() } }
+    @Published var audioMuted = false { didSet { audio.muted = audioMuted } }
+    @Published var audioGain = 1.0 { didSet { audio.gain = Float(audioGain); if audio.isGainSettable { audio.applySettings() } } }
+    @Published var audioHPF = false { didSet { audio.highPass = audioHPF } }
+    @Published var audioVoiceIso = false { didSet { audio.voiceIsolation = audioVoiceIso; audio.applySettings() } }
+    @Published var audioSampleRate = 48000.0 { didSet { audio.targetSampleRate = audioSampleRate; audio.applySettings() } }
+    @Published var audioChannelMode = 0 { didSet { audio.channelMode = audioChannelMode; audio.applySettings() } }
+    @Published var selectedMicUID = "" { didSet { audio.selectedInputUID = selectedMicUID; audio.applySettings(); refreshAudioLists() } }
+    @Published var selectedDataSource = "" { didSet { audio.selectedDataSource = selectedDataSource; audio.applySettings(); refreshAudioLists() } }
+    @Published var selectedPolar = "" { didSet { audio.selectedPolarPattern = selectedPolar; audio.applySettings() } }
+    @Published var micOptions: [AudioInputOption] = []
+    @Published var micDataSources: [String] = []
+    @Published var micPolars: [String] = []
+    @Published var vuPeakL: Float = -60
+    @Published var vuPeakR: Float = -60
+
+    // Local iPhone recording
+    @Published var localRecording = false
+    @Published var localRecordNote = ""
 
     let camera = CameraController()
+    let audio = AudioEngine()
     private let encoder = VideoEncoder()
     private let effects = EffectsProcessor()
     private let server = TransportServer()
@@ -111,20 +161,23 @@ final class StreamEngine: ObservableObject {
     private var statePending = false
     private(set) var thermalState = ProcessInfo.processInfo.thermalState
     private var lastKeyRequest = 0.0
+    private var lastActivity = CACurrentMediaTime()
+    private var autoDimTimer: Timer?
+    private var statsTimer: Timer?
+    private var savedBrightness: CGFloat = 0.5
+    private var isBrightnessZeroed = false
     private let countLock = NSLock()
     private var capCount = 0, encCount = 0, dropCount = 0
-    private var droppedFps = 0
+    private var droppedFps = 0, capFps = 0, encFps = 0
     private var encW = 0, encH = 0
-    private var capFps = 0, encFps = 0
+    private var active10Bit = false
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
 
     init() {
         startAutoDim()
-        encoder.onError = { [weak self] msg in
-            DispatchQueue.main.async { self?.status = msg }
-        }
+        encoder.onError = { [weak self] msg in DispatchQueue.main.async { self?.status = msg } }
         encoder.onFrame = { [weak self] data, isKey, pts in
             guard let self else { return }
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
@@ -135,11 +188,18 @@ final class StreamEngine: ObservableObject {
                 if now - self.lastKeyRequest > 1 { self.lastKeyRequest = now; self.encoder.requestKeyFrame() }
             }
         }
-        camera.onNeedReconfigure = { [weak self] in
-            self?.reconfigure()
+        audio.onAudio = { [weak self] pcm, sr, ch, pts in
+            guard let self, self.server.isConnected else { return }
+            self.server.send(makeAudioPacket(pcm16: pcm, sampleRate: sr, channels: ch, ptsUs: pts), droppable: true)
         }
-        camera.onSoftwareCrop = { [weak self] aspect in
-            self?.effects.update { $0.softwareCropAspect = aspect }
+        audio.onDevicesChanged = { [weak self] in self?.refreshAudioLists(); self?.sendState() }
+        camera.onNeedReconfigure = { [weak self] in self?.reconfigure() }
+        camera.onSoftwareCrop = { [weak self] aspect in self?.effects.update { $0.softwareCropAspect = aspect } }
+        camera.onEffectiveAngle = { [weak self] a in self?.effectiveAngle = a }
+        camera.onLocalRecordStatus = { [weak self] rec, note in
+            self?.localRecording = rec
+            self?.localRecordNote = note
+            self?.sendState()
         }
         camera.onFrame = { [weak self] pb, pts in
             guard let self, self.server.isConnected else { return }
@@ -180,7 +240,6 @@ final class StreamEngine: ObservableObject {
                 guard let self else { return }
                 self.connected = false
                 self.status = "Waiting for PC"
-                // Wake screen back up when PC stops using the camera so setup controls are visible again.
                 if self.dimScreen { self.dimScreen = false }
                 self.lastActivity = CACurrentMediaTime()
             }
@@ -197,6 +256,7 @@ final class StreamEngine: ObservableObject {
                     switch cmd {
                     case "set": if let k = obj["key"] as? String, let v = obj["value"] { self?.applyRemote(k, v) }
                     case "focus": if let x = obj["x"] as? Double, let y = obj["y"] as? Double { self?.tapFocus(CGPoint(x: x, y: y)) }
+                    case "record": if let on = obj["value"] as? Bool { self?.setLocalRecording(on) }
                     case "state": self?.sendState()
                     case "reset": self?.resetDefaults()
                     default: break
@@ -210,13 +270,19 @@ final class StreamEngine: ObservableObject {
                 self.statePending = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.statePending = false; self.sendState() }
             }.store(in: &bag)
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if !self.dimScreen {
+                self.vuPeakL = self.audio.peakL
+                self.vuPeakR = self.audio.peakR
+            }
+        }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.countLock.lock()
             let c = self.capCount, e = self.encCount, dr = self.dropCount
             self.capCount = 0; self.encCount = 0; self.dropCount = 0
-            self.droppedFps = dr
-            self.capFps = c; self.encFps = e
+            self.droppedFps = dr; self.capFps = c; self.encFps = e
             self.countLock.unlock()
             self.sendState()
         }
@@ -238,6 +304,10 @@ final class StreamEngine: ObservableObject {
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
+                self.audio.requestAccess { _ in
+                    self.audio.start()
+                    self.refreshAudioLists()
+                }
                 self.server.start()
                 self.started = true
                 self.refreshOptions()
@@ -253,16 +323,44 @@ final class StreamEngine: ObservableObject {
         autoDimTimer?.invalidate()
         statsTimer?.invalidate()
         restoreBrightnessTemporarily()
+        audio.stop()
         server.stop()
         camera.stop()
     }
 
-    // MARK: capability handling
+    func touch() { lastActivity = CACurrentMediaTime() }
+
+    private func startAutoDim() {
+        autoDimTimer?.invalidate()
+        autoDimTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.autoDim, self.connected, !self.dimScreen else { return }
+            if CACurrentMediaTime() - self.lastActivity >= 60 { self.dimScreen = true }
+        }
+    }
+
+    func refreshAudioLists() {
+        micOptions = audio.availableInputs
+        micDataSources = audio.availableDataSources
+        micPolars = audio.availablePolarPatterns
+    }
+
+    func setLocalRecording(_ on: Bool) {
+        if on { camera.startLocalRecording() } else { camera.stopLocalRecording() }
+    }
+
+    private func updateEffectsColorFlags() {
+        effects.update {
+            $0.rawPassthrough = self.rawPassthrough
+            $0.lowestLatency = self.lowestLatency
+            $0.output10Bit = (!self.lowestLatency && self.rawPassthrough && self.colorProfile.is10Bit)
+            $0.toneMapLog = self.toneMapLog && (self.colorProfile == .log || self.colorProfile == .log2)
+        }
+    }
 
     private func refreshOptions() {
         options = CameraController.availableModes(lens: lens, cinematic: cinematic)
         if options.isEmpty {
-            status = cinematic ? "No Cinematic formats on \(lens.rawValue) (iOS 26 needed)" : "No video formats found"
+            status = cinematic ? "No Cinematic formats on \(lens.rawValue)" : "No video formats found"
         }
         suppress = true
         if !options.contains(where: { $0.mode == mode }) {
@@ -291,20 +389,25 @@ final class StreamEngine: ObservableObject {
     private func reconfigure() {
         guard started, !suppress else { return }
         camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1)
-        camera.setRotation(CGFloat(orientation * 90))
+        camera.setRotationMode(orientation)
         camera.prepareCrop(crop)
-        camera.configure(lens: lens, cinematic: cinematic, mode: mode, fps: fps, hdr: videoHDR,
-                         mirrored: mirrored) { [weak self] r in
+        camera.configure(
+            lens: lens, cinematic: cinematic, mode: mode, fps: fps,
+            colorProfile: colorProfile, rawPassthrough: rawPassthrough,
+            lowestLatency: lowestLatency, mirrored: mirrored
+        ) { [weak self] r in
             guard let self else { return }
             self.cinematicActive = r.cinematicActive
+            self.active10Bit = r.output10Bit
+            self.effects.update { $0.output10Bit = r.output10Bit }
             if let range = r.apertureRange {
                 self.apertureRange = Double(range.lowerBound)...Double(range.upperBound)
-                self.aperture = Double(r.apertureDefault ?? range.lowerBound)
+                self.aperture = Double(r.apertureDefault ?? min(max(2.0, range.lowerBound), range.upperBound))
             }
             if self.cinematic && !r.cinematicActive && r.ok {
-                self.status = "Cinematic OFF: iOS refused it for \(self.lens.rawValue) \(self.mode.label)@\(self.fps) [\(r.diag)]"
+                self.status = "Cinematic OFF: \(self.lens.rawValue) \(self.mode.label)@\(self.fps) [\(r.diag)]"
             } else if r.cinematicActive {
-                self.status = "Cinematic ON"
+                self.status = "Cinematic f/\(String(format: "%.1f", self.aperture))"
             }
             if !r.ok {
                 self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"
@@ -324,20 +427,23 @@ final class StreamEngine: ObservableObject {
         let sw = encW > 0 ? encW : mode.width
         let sh = encH > 0 ? encH : mode.height
         countLock.unlock()
-        // H.264 hardware encoders reject > 4096 dimensions (e.g. 4224px square sensor); auto-switch to HEVC if needed.
-        if codec == .h264 && (sw > 4096 || sh > 4096) {
-            suppress = true
-            codec = .hevc
-            suppress = false
-            status = "Switched to HEVC (\(sw)x\(sh) exceeds H.264 4096px limit)"
+        if codec == .h264 && (sw > 4096 || sh > 4096 || (rawPassthrough && colorProfile.is10Bit)) {
+            suppress = true; codec = .hevc; suppress = false
+            status = "Switched to HEVC (required for >4096px or 10-bit Log/HDR)"
         }
         let pixels = Double(sw * sh)
-        let bpp = codec == .hevc ? 0.05 : 0.09
-        let auto = min(120, max(6, pixels * Double(fps) * bpp / 1_000_000))
+        let bpp = codec == .hevc ? (active10Bit ? 0.07 : 0.05) : 0.09
+        let auto = min(140, max(6, pixels * Double(fps) * bpp / 1_000_000))
         effectiveBitrateMbps = autoBitrate ? auto : bitrateMbps
-        encoder.configure(codec: codec, width: sw, height: sh, fps: fps,
-                          bitrate: Int(effectiveBitrateMbps * 1_000_000))
-        server.sendBudgetBytes = max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))
+        encoder.configure(
+            codec: codec, width: sw, height: sh, fps: fps,
+            bitrate: Int(effectiveBitrateMbps * 1_000_000),
+            colorProfile: colorProfile, rawPassthrough: rawPassthrough,
+            lowestLatency: lowestLatency
+        )
+        server.sendBudgetBytes = lowestLatency
+            ? max(200_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.2))
+            : max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))
         sendHello()
     }
 
@@ -346,18 +452,21 @@ final class StreamEngine: ObservableObject {
 
     private func sendHello() {
         let d: [String: Any] = [
-            "v": 1,
+            "v": 2,
             "name": UIDevice.current.name,
             "width": streamW,
             "height": streamH,
             "fps": fps,
-            "codec": codec.wire
+            "codec": codec.wire,
+            "bitDepth": encoder.is10Bit ? 10 : 8,
+            "colorProfile": colorProfile.rawValue,
+            "rawPass": rawPassthrough,
+            "audioRate": Int(audio.activeRate),
+            "audioCh": Int(audio.activeChannels)
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
         server.send(makePacket(type: .hello, payload: data), droppable: false)
     }
-
-    // MARK: manual controls
 
     private func applyExposure() {
         if manualExposure { camera.setManualExposure(iso: Float(iso), shutterDenominator: shutterDenominator) }
@@ -368,6 +477,9 @@ final class StreamEngine: ObservableObject {
         if manualFocus { camera.setManualFocus(Float(focusPosition)) }
         else if lockFocus { camera.setLockFocus(true) }
         else { camera.setAutoFocus() }
+    }
+    private func applyWB() {
+        if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
     }
 
     private func setDim(_ on: Bool) {
@@ -390,15 +502,15 @@ final class StreamEngine: ObservableObject {
     }
 
     func resetDefaults() {
+        lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = true
         zoom = 1; exposureBias = 0; manualExposure = false; manualFocus = false; manualWB = false
         lockExposure = false; lockFocus = false; torchPct = 0
-        background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; lutIntensity = 1
-        stabilization = 0; lowLightBoost = true; videoHDR = false; centerStage = false
+        background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; vignette = 0; lutIntensity = 1
+        retouchEnabled = false; retouchSmooth = 0.45; retouchTexture = 0.65; retouchShine = 0.35
+        retouchUnderEye = 0.25; retouchEyeClarity = 0.35; retouchTeeth = 0.25
+        stabilization = 0; lowLightBoost = true; centerStage = false
         orientation = 0; crop = 0; mirrored = false; dimScreen = false
-    }
-
-    private func applyWB() {
-        if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
+        audioMuted = false; audioGain = 1.0; audioHPF = false; audioVoiceIso = false
     }
 
     func tapFocus(_ normalized: CGPoint) { camera.focus(at: normalized, cinematic: cinematicActive) }
@@ -422,7 +534,7 @@ final class StreamEngine: ObservableObject {
         lutName = nil
     }
 
-    // MARK: remote control from the PC app
+    // MARK: Remote control from PC app
 
     private func num(_ v: Any) -> Double? {
         if let d = v as? Double { return d }
@@ -436,17 +548,19 @@ final class StreamEngine: ObservableObject {
         let n = num(v)
         let b = (n ?? 0) != 0
         switch key {
+        case "lowestLatency": lowestLatency = b
+        case "colorProfile": if let s = v as? String, let cp = ColorProfile(rawValue: s) { colorProfile = cp }
+        case "rawPass": rawPassthrough = b
+        case "toneMapLog": toneMapLog = b
         case "lens": if let s = v as? String, let l = Lens(rawValue: s) { lens = l }
         case "cinematic": cinematic = b
-        case "mode":
-            if let s = v as? String, let o = options.first(where: { $0.mode.id == s }) { mode = o.mode }
+        case "mode": if let s = v as? String, let o = options.first(where: { $0.mode.id == s }) { mode = o.mode }
         case "fps": if let n { let f = Int(n); if fpsOptions.contains(f) { fps = f } }
         case "codec": if let s = v as? String { codec = (s == "H.264") ? .h264 : .hevc }
         case "autoBitrate": autoBitrate = b
         case "bitrate": if let n { bitrateMbps = max(4, min(200, n)) }
         case "stab": if let n { stabilization = max(0, min(Self.stabModes.count - 1, Int(n))) }
         case "lowLight": lowLightBoost = b
-        case "hdr": videoHDR = b
         case "centerStage": centerStage = b
         case "zoom": if let n { zoom = max(zoomRange.lowerBound, min(n, zoomRange.upperBound)) }
         case "torchPct": if let n { torchPct = max(0, min(100, n)) }
@@ -456,6 +570,7 @@ final class StreamEngine: ObservableObject {
         case "autoDim": autoDim = b; lastActivity = CACurrentMediaTime()
         case "contrast": if let n { contrast = max(0.5, min(1.8, n)) }
         case "sharp": if let n { sharpness = max(0, min(2, n)) }
+        case "vignette": if let n { vignette = max(0, min(2, n)) }
         case "crop": if let n { crop = max(0, min(CameraController.cropNames.count - 1, Int(n))) }
         case "ev": if let n { exposureBias = max(-3, min(3, n)) }
         case "manualExp": manualExposure = b
@@ -466,12 +581,29 @@ final class StreamEngine: ObservableObject {
         case "manualWB": manualWB = b
         case "kelvin": if let n { kelvin = max(2500, min(8000, n)) }
         case "aperture": if let n { aperture = max(apertureRange.lowerBound, min(n, apertureRange.upperBound)) }
-        case "angle": if let n { orientation = max(0, min(3, Int(n))) }
+        case "angle": if let n { orientation = max(0, min(4, Int(n))) }
         case "mirror": mirrored = b
         case "bg": if let s = v as? String, let m = BackgroundMode(rawValue: s) { background = m }
         case "blur": if let n { blurRadius = max(4, min(50, n)) }
         case "bright": if let n { brightness = max(-0.5, min(0.5, n)) }
         case "sat": if let n { saturation = max(0, min(2, n)) }
+        case "retouch": retouchEnabled = b
+        case "retouchSmooth": if let n { retouchSmooth = max(0, min(1, n)) }
+        case "retouchTexture": if let n { retouchTexture = max(0, min(1, n)) }
+        case "retouchShine": if let n { retouchShine = max(0, min(1, n)) }
+        case "retouchUnderEye": if let n { retouchUnderEye = max(0, min(1, n)) }
+        case "retouchEye": if let n { retouchEyeClarity = max(0, min(1, n)) }
+        case "retouchTeeth": if let n { retouchTeeth = max(0, min(1, n)) }
+        case "audioEnabled": audioEnabled = b
+        case "audioMuted": audioMuted = b
+        case "audioGain": if let n { audioGain = max(0, min(4, n)) }
+        case "audioHPF": audioHPF = b
+        case "audioVoiceIso": audioVoiceIso = b
+        case "audioRate": if let n { audioSampleRate = n < 46000 ? 44100 : 48000 }
+        case "audioChMode": if let n { audioChannelMode = max(0, min(2, Int(n))) }
+        case "micUID": if let s = v as? String { selectedMicUID = s }
+        case "micSource": if let s = v as? String { selectedDataSource = s }
+        case "micPolar": if let s = v as? String { selectedPolar = s }
         default: break
         }
     }
@@ -483,6 +615,13 @@ final class StreamEngine: ObservableObject {
         countLock.unlock()
         let availLenses = Lens.allCases.filter { $0.device(cinematic: cinematic) != nil }.map(\.rawValue)
         let d: [String: Any] = [
+            "lowestLatency": lowestLatency,
+            "colorProfile": colorProfile.rawValue,
+            "colorProfiles": camera.availableColorProfiles,
+            "colorActive": camera.activeColorName,
+            "rawPass": rawPassthrough,
+            "toneMapLog": toneMapLog,
+            "bitDepth": encoder.is10Bit ? 10 : 8,
             "lens": lens.rawValue, "lenses": availLenses,
             "cinematic": cinematic, "cinematicActive": cinematicActive,
             "mode": mode.id, "modes": options.map { $0.mode.id }, "modeLabels": options.map { $0.mode.label },
@@ -490,17 +629,30 @@ final class StreamEngine: ObservableObject {
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
             "stab": stabilization, "stabActive": camera.activeStabName,
             "zMin": zoomRange.lowerBound, "zMax": zoomRange.upperBound,
-            "lowLight": lowLightBoost, "hdr": videoHDR, "centerStage": centerStage,
+            "lowLight": lowLightBoost, "centerStage": centerStage,
             "zoom": zoom, "torchPct": torchPct, "lockExposure": lockExposure, "lockFocus": lockFocus,
-            "dim": dimScreen, "autoDim": autoDim, "contrast": contrast, "sharp": sharpness,
+            "dim": dimScreen, "autoDim": autoDim,
+            "contrast": contrast, "sharp": sharpness, "vignette": vignette,
             "crop": crop, "dropped": df, "ev": exposureBias,
             "manualExp": manualExposure, "iso": iso, "shutter": shutterDenominator,
             "manualFocus": manualFocus, "focus": focusPosition, "manualWB": manualWB, "kelvin": kelvin,
             "aperture": aperture, "apMin": apertureRange.lowerBound, "apMax": apertureRange.upperBound,
-            "angle": orientation, "capFps": cf, "encFps": ef, "encW": ew, "encH": eh, "mirror": mirrored,
+            "angle": orientation, "effAngle": effectiveAngle,
+            "capFps": cf, "encFps": ef, "encW": ew, "encH": eh, "mirror": mirrored,
             "bg": background.rawValue, "blur": blurRadius, "bright": brightness, "sat": saturation,
-            "status": status + (thermalState.rawValue >= 2 ? "  [PHONE HOT - lower fps/resolution or blank screen]" : ""),
-            "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive,
+            "retouch": retouchEnabled, "retouchSmooth": retouchSmooth, "retouchTexture": retouchTexture,
+            "retouchShine": retouchShine, "retouchUnderEye": retouchUnderEye,
+            "retouchEye": retouchEyeClarity, "retouchTeeth": retouchTeeth,
+            "audioEnabled": audioEnabled, "audioMuted": audioMuted, "audioGain": audioGain,
+            "audioHPF": audioHPF, "audioVoiceIso": audioVoiceIso,
+            "audioRate": Int(audioSampleRate), "audioChMode": audioChannelMode,
+            "micUID": selectedMicUID, "micUIDs": micOptions.map(\.uid), "micNames": micOptions.map(\.name),
+            "micSource": selectedDataSource, "micSources": micDataSources,
+            "micPolar": selectedPolar, "micPolars": micPolars,
+            "vuL": Double(audio.peakL), "vuR": Double(audio.peakR),
+            "localRec": localRecording, "localRecNote": localRecordNote,
+            "status": status + (thermalState.rawValue >= 2 ? "  [PHONE HOT]" : ""),
+            "note": camera.unsupportedNote, "hdrActive": camera.hdrActive, "lowLightActive": camera.lowLightActive
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
         server.send(makePacket(type: .state, payload: data), droppable: false)
