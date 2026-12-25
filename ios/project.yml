@@ -36,6 +36,7 @@ targets:
           - _cloudecam._tcp
     settings:
       base:
+        PRODUCT_NAME: CloudeCam
         PRODUCT_BUNDLE_IDENTIFIER: com.filmybro48.cloudecam
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"

@@ -348,7 +348,7 @@ void UploadPreviewTexture(const uint32_t* bgra, int w, int h) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
-        td.Usage = DXGI_USAGE_DYNAMIC; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.Usage = D3D11_USAGE_DYNAMIC; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         if (FAILED(g_d3d->CreateTexture2D(&td, nullptr, &g_pvTex))) return;
         g_d3d->CreateShaderResourceView(g_pvTex.Get(), nullptr, &g_pvSrv);

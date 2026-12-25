@@ -24,6 +24,7 @@ targets:
         NSHighResolutionCapable: true
     settings:
       base:
+        PRODUCT_NAME: CloudeCamMac
         PRODUCT_BUNDLE_IDENTIFIER: com.filmybro48.cloudecam.mac
         GENERATE_INFOPLIST_FILE: NO
         ENABLE_APP_SANDBOX: NO

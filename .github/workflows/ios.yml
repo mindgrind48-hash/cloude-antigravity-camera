@@ -23,12 +23,10 @@ jobs:
       - name: Install XcodeGen (prebuilt binary)
         run: |
           curl -sSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
-          unzip -q /tmp/xcodegen.zip -d /tmp/xg
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
           chmod +x /tmp/xg/xcodegen/bin/xcodegen
-          sudo mkdir -p /usr/local/bin
-          sudo cp /tmp/xg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
-          sudo cp -R /tmp/xg/xcodegen/share /usr/local/share || true
-          xcodegen --version
+          echo "/tmp/xg/xcodegen/bin" >> "$GITHUB_PATH"
+          /tmp/xg/xcodegen/bin/xcodegen --version
 
       - name: Generate project
         working-directory: ios
