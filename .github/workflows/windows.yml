@@ -61,10 +61,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: CloudeCam-windows
-          path: |
-            CloudeCam-windows.zip
-            dist/CloudeCam.exe
-            dist/cloudecam_vcam.dll
+          path: CloudeCam-windows.zip
 
       - uses: actions/upload-artifact@v7
         with:

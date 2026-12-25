@@ -90,6 +90,18 @@ static void TestColorMatricesAndToneMap() {
     CHECK(ColorMatrixForProfile("hlg") == ColorMatrix::BT2020, "hlg selects BT.2020 matrix");
     CHECK(ColorMatrixForProfile("hdr") == ColorMatrix::BT709, "hdr selects BT.709 matrix");
     CHECK(ColorMatrixForProfile("srgb") == ColorMatrix::BT709, "srgb selects BT.709 matrix");
+
+    // True HLG / StandardHDR / AppleLog -> Rec.709 conversions
+    CHECK(ToneMapKindForProfile("hdr") == ToneMapKind::StandardHDR, "hdr uses StandardHDR rolloff");
+    CHECK(ToneMapKindForProfile("hlg") == ToneMapKind::HLG, "hlg uses BT.2100 HLG->709");
+    CHECK(ToneMapKindForProfile("log") == ToneMapKind::AppleLog, "log uses AppleLog->709");
+    CHECK(ToneMapKindForProfile("srgb") == ToneMapKind::None, "srgb requires no tone map");
+    uint32_t rh, gh, bh;
+    YuvToRgbLimited(180, 110, 150, ColorMatrix::BT2020, true, rh, gh, bh, ToneMapKind::HLG);
+    CHECK(rh <= 255 && gh <= 255 && bh <= 255, "HLG->Rec.709 stays within 8-bit bounds");
+    uint32_t rs, gs, bs;
+    YuvToRgbLimited(220, 128, 128, ColorMatrix::BT709, true, rs, gs, bs, ToneMapKind::StandardHDR);
+    CHECK(rs <= 255 && gs <= 255 && bs <= 255, "StandardHDR->Rec.709 stays within 8-bit bounds");
 }
 
 static void TestBridgeDecouplingAndPreviewPause() {

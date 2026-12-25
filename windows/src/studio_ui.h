@@ -381,7 +381,13 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         if (CleanSliderFloat("Flash / Torch", &torch, 0, 100, "%.0f%%", uiScale)) sendSet("torchPct", std::to_string(torch));
         bool ll = js::Bool(stJson, "lowLight", true);
         if (ImGui::Checkbox("Low-light boost", &ll)) sendSet("lowLight", ll ? "true" : "false");
-        ImGui::SameLine();
+        bool llAct = js::Bool(stJson, "lowLightActive");
+        int curFpsVal = js::Int(stJson, "fps", 30);
+        ui::InfoTip("Low-Light Boost",
+                    "ON by default. Automatically brightens dark rooms cleanly at 24–30 fps by extending sensor exposure time when ambient light drops.",
+                    "Automatically goes to standby above 30 fps (60/120 fps shutters are too short); can add slight motion blur in very dark scenes.",
+                    llAct ? "Status: ACTIVE right now." : (curFpsVal > 30 ? "Status: Standby (frame rate > 30 fps)." : "Status: Standby (bright scene or unsupported lens)."),
+                    uiScale);
         bool lAE = js::Bool(stJson, "lockExposure");
         if (ImGui::Checkbox("Lock AE", &lAE)) sendSet("lockExposure", lAE ? "true" : "false");
         ImGui::SameLine();
@@ -526,23 +532,46 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         ImGui::TextDisabled("Stream: %d-bit (%s)  |  vCam: 8-bit NV12",
                             bitDepth, activeClr.empty() ? "sRGB" : activeClr.c_str());
 
+        std::string colorDbg = js::Raw(stJson, "colorDebug");
+        if (!colorDbg.empty()) {
+            ImGui::TextDisabled("Sensor: %s", colorDbg.c_str());
+        }
+
         bool rawPass = js::Bool(stJson, "rawPass");
         if (ImGui::Checkbox("Raw Passthrough (grade elsewhere)", &rawPass)) sendSet("rawPass", rawPass ? "true" : "false");
         ui::InfoTip("Raw Passthrough vs Native Grade",
                     "Sends untouched 10-bit HDR/Log video directly to PC/editor without phone-side LUTs, retouch, or blur.",
                     "Capture/encoder 10-bit depth stays active whenever a 10-bit profile is chosen, even with Raw Passthrough OFF.", nullptr, uiScale);
 
-        bool tmPhone = js::Bool(stJson, "toneMapLog", true);
-        if (ImGui::Checkbox("iPhone Log -> Rec.709 curve", &tmPhone)) sendSet("toneMapLog", tmPhone ? "true" : "false");
+        bool tmPhone = js::Bool(stJson, "toneMapLog", false);
+        if (ImGui::Checkbox("iPhone: Send HDR / Log as Rec.709", &tmPhone)) sendSet("toneMapLog", tmPhone ? "true" : "false");
+        ui::InfoTip("Convert HDR / Log -> Rec.709 on iPhone",
+                    "Converts HLG, Standard HDR, Apple Log, and Log 2 into ready-to-use Rec.709 video directly on iPhone before streaming.",
+                    "Outputs 8-bit Rec.709 instead of raw 10-bit Log/HDR. Turn OFF if grading raw 10-bit on PC.", nullptr, uiScale);
         ImGui::EndDisabled();
 
+        if (u.scene) {
+            bool pcRec709 = u.scene->color.toneMapLog;
+            if (ImGui::Button(pcRec709 ? "PC Convert HDR/Log -> Rec.709: ON" : "Convert HDR / Log -> Rec.709 (PC)", ImVec2(-1, 34.0f * uiScale))) {
+                u.scene->color.toneMapLog = !pcRec709;
+                if (u.settings) {
+                    u.settings->previewToneMapLog = u.scene->color.toneMapLog;
+                    if (u.onPreviewToneMapChanged) u.onPreviewToneMapChanged(u.settings->previewToneMapLog);
+                    if (u.onSaveSettings) u.onSaveSettings();
+                }
+            }
+            ui::InfoTip("PC One-Click HDR / Log -> Rec.709",
+                        "Converts incoming HLG BT.2020 (true BT.2100 OETF^-1 + gamut matrix), Standard HDR, Apple Log & Log 2 into Rec.709 for Preview, Virtual Camera (OBS/Zoom/Teams), AND MP4 recording.",
+                        "Uses CPU on full-res frames when active for Virtual Camera/Recording.", nullptr, uiScale);
+        }
+
         if (u.settings) {
-            if (ImGui::Checkbox("PC Preview Log -> Rec.709 (preview only)", &u.settings->previewToneMapLog)) {
+            if (ImGui::Checkbox("PC Preview Only: HDR / Log -> Rec.709", &u.settings->previewToneMapLog)) {
                 if (u.onPreviewToneMapChanged) u.onPreviewToneMapChanged(u.settings->previewToneMapLog);
                 if (u.onSaveSettings) u.onSaveSettings();
             }
-            ui::InfoTip("Preview-Only Log Tone Mapping",
-                        "Gives flat Apple Log / Log 2 footage natural Rec.709 contrast in the PC preview window.",
+            ui::InfoTip("Preview-Only Tone Mapping",
+                        "Gives flat Apple Log / HLG / HDR footage natural Rec.709 contrast ONLY in the PC preview window.",
                         "Does NOT alter the encoded stream, recording, or virtual camera output.", nullptr, uiScale);
         }
 
@@ -566,12 +595,16 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
             float rs = js::Float(stJson, "retouchSmooth", 0.45f), tx = js::Float(stJson, "retouchTexture", 0.65f);
             float sh = js::Float(stJson, "retouchShine", 0.35f), ue = js::Float(stJson, "retouchUnderEye", 0.25f);
             float ec = js::Float(stJson, "retouchEye", 0.35f), tt = js::Float(stJson, "retouchTeeth", 0.25f);
-            if (ImGui::SliderFloat("Skin Smooth", &rs, 0, 1)) sendSet("retouchSmooth", std::to_string(rs));
-            if (ImGui::SliderFloat("Pore Texture", &tx, 0, 1)) sendSet("retouchTexture", std::to_string(tx));
-            if (ImGui::SliderFloat("Shine Control", &sh, 0, 1)) sendSet("retouchShine", std::to_string(sh));
-            if (ImGui::SliderFloat("Under-Eye Lift", &ue, 0, 1)) sendSet("retouchUnderEye", std::to_string(ue));
-            if (ImGui::SliderFloat("Eye Clarity", &ec, 0, 1)) sendSet("retouchEye", std::to_string(ec));
-            if (ImGui::SliderFloat("Teeth Brighten", &tt, 0, 1)) sendSet("retouchTeeth", std::to_string(tt));
+            float gl = js::Float(stJson, "retouchGlow", 0.0f), wm = js::Float(stJson, "retouchWarmth", 0.0f);
+            if (CleanSliderFloat("Skin Smooth", &rs, 0, 1, "%.2f", uiScale)) sendSet("retouchSmooth", std::to_string(rs));
+            if (CleanSliderFloat("Pore Texture", &tx, 0, 1, "%.2f", uiScale)) sendSet("retouchTexture", std::to_string(tx));
+            if (CleanSliderFloat("Shine Control", &sh, 0, 1, "%.2f", uiScale)) sendSet("retouchShine", std::to_string(sh));
+            if (CleanSliderFloat("Under-Eye Lift", &ue, 0, 1, "%.2f", uiScale)) sendSet("retouchUnderEye", std::to_string(ue));
+            if (CleanSliderFloat("Eye Clarity", &ec, 0, 1, "%.2f", uiScale)) sendSet("retouchEye", std::to_string(ec));
+            if (CleanSliderFloat("Teeth Brighten", &tt, 0, 1, "%.2f", uiScale)) sendSet("retouchTeeth", std::to_string(tt));
+            if (CleanSliderFloat("Soft-Skin Glow", &gl, 0, 1, "%.2f", uiScale)) sendSet("retouchGlow", std::to_string(gl));
+            if (CleanSliderFloat("Skin Warmth", &wm, -1, 1, "%+.2f", uiScale)) sendSet("retouchWarmth", std::to_string(wm));
+            ImGui::TextDisabled("Async Vision + 1/4-res blur for 4K60. Glow/Warmth are software styles.");
         }
 
         static const char* bgs[] = {"Off", "Blur", "Replace", "Green key", "Blue key"};
@@ -949,15 +982,16 @@ inline void RenderStudioUI(StudioUIContext& u) {
 
         // Right-aligned action cluster
         float btnH = 36.0f * uiScale;
-        bool showFullLabels = (vp->Size.x >= 1220.0f * uiScale);
-        float wSnap = showFullLabels ? 92.0f * uiScale : 44.0f * uiScale;
-        float wRec  = showFullLabels ? 88.0f * uiScale : 44.0f * uiScale;
-        float wPriv = showFullLabels ? 96.0f * uiScale : 44.0f * uiScale;
-        float wPaus = showFullLabels ? 98.0f * uiScale : 44.0f * uiScale;
+        bool showFullLabels = (vp->Size.x >= 1340.0f * uiScale);
+        float w709  = showFullLabels ? 86.0f * uiScale : 44.0f * uiScale;
+        float wSnap = showFullLabels ? 88.0f * uiScale : 44.0f * uiScale;
+        float wRec  = showFullLabels ? 84.0f * uiScale : 44.0f * uiScale;
+        float wPriv = showFullLabels ? 92.0f * uiScale : 44.0f * uiScale;
+        float wPaus = showFullLabels ? 94.0f * uiScale : 44.0f * uiScale;
         float wDiag = 44.0f * uiScale;
         float wInsp = 44.0f * uiScale;
         float gap = 6.0f * uiScale;
-        float rightClusterW = wSnap + wRec + wPriv + wPaus + wDiag + wInsp + gap * 5.0f + 12.0f * uiScale;
+        float rightClusterW = w709 + wSnap + wRec + wPriv + wPaus + wDiag + wInsp + gap * 6.0f + 12.0f * uiScale;
 
         // Compact telemetry (only if room remains)
         float curX = ImGui::GetCursorPosX();
@@ -973,6 +1007,19 @@ inline void RenderStudioUI(StudioUIContext& u) {
         (void)curX;
 
         ImGui::SetCursorPos(ImVec2(std::max(10.0f, availBeforeRight), (topH - btnH) * 0.5f));
+        bool r709On = u.scene && u.scene->color.toneMapLog;
+        if (icons::IconButton("tb_709", icons::Kind::Color, showFullLabels ? "709" : "",
+                              uiScale, ImVec2(w709, btnH), r709On, ImVec4(0.16f, 0.52f, 0.42f, 1.0f)) && u.scene) {
+            u.scene->color.toneMapLog = !r709On;
+            if (u.settings) {
+                u.settings->previewToneMapLog = u.scene->color.toneMapLog;
+                if (u.onPreviewToneMapChanged) u.onPreviewToneMapChanged(u.settings->previewToneMapLog);
+                if (u.onSaveSettings) u.onSaveSettings();
+            }
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One-Click HDR / HLG / Apple Log -> Rec.709 (Preview + Virtual Cam + Record)");
+
+        ImGui::SameLine(0.0f, gap);
         if (icons::IconButton("tb_snap", icons::Kind::Snap, showFullLabels ? "Snap" : "", uiScale, ImVec2(wSnap, btnH)) && u.onSnapshot) {
             u.onSnapshot();
         }

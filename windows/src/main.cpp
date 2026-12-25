@@ -184,11 +184,19 @@ VOID WINAPI BrowseCb(DWORD, PVOID, PDNS_RECORD rec) {
 }
 void StartDiscovery() {
     static DNS_SERVICE_CANCEL cancel{};
+    static bool active = false;
+    if (active) {
+        DnsServiceBrowseCancel(&cancel);
+        cancel = {};
+        active = false;
+    }
     DNS_SERVICE_BROWSE_REQUEST req{};
     req.Version = DNS_QUERY_REQUEST_VERSION1;
     req.QueryName = L"_cloudecam._tcp.local";
     req.pBrowseCallback = BrowseCb;
-    DnsServiceBrowse(&req, &cancel);
+    if (DnsServiceBrowse(&req, &cancel) == DNS_REQUEST_PENDING) {
+        active = true;
+    }
 }
 
 bool RecvAll(SOCKET s, void* buf, int len) {
@@ -227,6 +235,10 @@ void ProcessFullResFrame(const uint8_t* base, uint32_t stride, uint32_t planeH, 
     if (needCompose) {
         int pipW = 0, pipH = 0;
         std::lock_guard<std::mutex> lk(g_sceneMu);
+        {
+            std::lock_guard<std::mutex> mk(g_mutex);
+            g_scene.color.activeProfile = g_helloProfile;
+        }
         if (g_scene.pipEnabled && g_webcam.selected > 0) g_webcam.GetFrame(pipBgra, pipW, pipH);
         g_scene.Apply(fullBgra, (int)raw->w, (int)raw->h, pipBgra.empty() ? nullptr : pipBgra.data(), pipW, pipH);
         g_bridge.PushBGRA(fullBgra.data(), raw->w, raw->h, pts, /*alsoBuildPreview=*/true);
@@ -358,11 +370,33 @@ void RunSession(SOCKET s, const std::wstring& via) {
     g_decInitPending = false;
 }
 
+static SOCKET ConnectWithTimeout(const std::string& host, uint16_t port, int timeoutMs = 1500) {
+    addrinfo hints{}, *res = nullptr;
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) return INVALID_SOCKET;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { freeaddrinfo(res); return INVALID_SOCKET; }
+    u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
+    int rc = connect(s, res->ai_addr, (int)res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc != 0 && WSAGetLastError() != WSAEWOULDBLOCK) { closesocket(s); return INVALID_SOCKET; }
+    if (rc != 0) {
+        fd_set wr; FD_ZERO(&wr); FD_SET(s, &wr);
+        timeval tv{ timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+        if (select(0, nullptr, &wr, nullptr, &tv) <= 0) { closesocket(s); return INVALID_SOCKET; }
+        int err = 1, elen = sizeof(err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &elen) != 0 || err != 0) { closesocket(s); return INVALID_SOCKET; }
+    }
+    nb = 0; ioctlsocket(s, FIONBIO, &nb);
+    return s;
+}
+
 void NetworkThread() {
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
     StartDiscovery();
+    int failStreak = 0;
     while (g_run) {
         SOCKET s = INVALID_SOCKET;
         std::wstring via, diag;
@@ -378,42 +412,55 @@ void NetworkThread() {
             }
         }
         if (s == INVALID_SOCKET) {
-            std::string host; uint16_t port = kPhonePort;
+            std::string host; uint16_t foundPort = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mutex);
-                if (g_wifiRequested && !g_wifiHost.empty()) { host = g_wifiHost; port = kPhonePort; }
-                else if (!g_foundHost.empty()) { host = g_foundHost; if (g_foundPort) port = g_foundPort; }
+                if (g_wifiRequested && !g_wifiHost.empty()) { host = g_wifiHost; }
+                else if (!g_foundHost.empty()) { host = g_foundHost; foundPort = g_foundPort; }
             }
-            if (host.empty()) {
-                static int tick = 0;
-                if ((tick++ % 3) == 0) {
-                    SetStatus(L"Scanning Wi-Fi for CloudeCam...");
-                    host = ScanLanForPhone(kPhonePort);
+            if (host.empty() || failStreak >= 3) {
+                if (failStreak >= 3) {
+                    StartDiscovery();
+                    std::lock_guard<std::mutex> lk(g_mutex);
+                    g_foundPort = 0;
+                }
+                SetStatus(L"Scanning Wi-Fi for CloudeCam...");
+                std::string scanned = ScanLanForPhone(kPhonePort);
+                if (!scanned.empty()) {
+                    host = scanned;
+                    std::lock_guard<std::mutex> lk(g_mutex);
+                    g_foundHost = scanned; g_foundPort = kPhonePort;
                 }
             }
             if (!host.empty()) {
-                addrinfo hints{}, *res = nullptr;
-                hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
-                if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) == 0 && res) {
-                    SOCKET t = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                    if (t != INVALID_SOCKET && connect(t, res->ai_addr, (int)res->ai_addrlen) == 0) { s = t; via = L"Wi-Fi"; }
-                    else if (t != INVALID_SOCKET) closesocket(t);
-                    freeaddrinfo(res);
+                // ALWAYS try fixed port 5586 first (prevents stale dead Bonjour random ports after crash!)
+                s = ConnectWithTimeout(host, kPhonePort, 1500);
+                if (s == INVALID_SOCKET && foundPort != 0 && foundPort != kPhonePort) {
+                    s = ConnectWithTimeout(host, foundPort, 1500);
                 }
+                if (s != INVALID_SOCKET) via = L"Wi-Fi";
             } else { diag += L"Wi-Fi: no phone found yet."; }
         }
         if (s == INVALID_SOCKET) {
+            failStreak++;
             SetStatus(L"Waiting for iPhone — " + diag);
-            for (int k = 0; k < 15 && g_run; ++k) Sleep(100);
+            for (int k = 0; k < 10 && g_run; ++k) Sleep(100);
             continue;
         }
+        failStreak = 0;
         int nd = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&nd, sizeof(nd));
-        DWORD to = 8000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+        BOOL ka = TRUE; setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char*)&ka, sizeof(ka));
+        // 3.5s receive timeout detects crashed/reset iPhone quickly (phone sends STATE heartbeat every 1s)
+        DWORD to = 3500; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
         RunSession(s, via);
         SOCKET old = g_sock.exchange(INVALID_SOCKET);
         if (old != INVALID_SOCKET) closesocket(old);
         g_linked.store(false);
-        if (g_run) { SetStatus(L"Disconnected — reconnecting..."); Sleep(500); }
+        {
+            std::lock_guard<std::mutex> lk(g_mutex);
+            g_foundPort = 0; // Clear stale port so next connect always uses live port 5586 / fresh Bonjour
+        }
+        if (g_run) { SetStatus(L"Disconnected — reconnecting..."); Sleep(350); }
     }
     MFShutdown(); CoUninitialize(); WSACleanup();
 }
