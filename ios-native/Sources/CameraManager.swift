@@ -52,6 +52,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var zoomFactor: Double = 1
     @Published private(set) var cinematicSupported = false
     @Published private(set) var portraitSupported = false
+    @Published private(set) var rawCaptureSupported = false
+    @Published var rawCaptureEnabled = false
     @Published private(set) var simulatedApertureRange: ClosedRange<Float> = 2...16
     @Published var simulatedAperture: Float = 2.8
     @Published private(set) var lastPhoto: UIImage?
@@ -151,6 +153,13 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             let portraitAvailable = self.photoOutput.isPortraitEffectsMatteDeliverySupported
+            let proRAWAvailable = self.photoOutput.isAppleProRAWSupported
+            if proRAWAvailable {
+                // Apple requires ProRAW to be enabled before the capture
+                // session starts running.
+                self.photoOutput.isAppleProRAWEnabled = true
+            }
+            let rawAvailable = !self.photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
             let cinematicCapability: (Bool, Float, Float, Float)
             if #available(iOS 26.0, *), input.isCinematicVideoCaptureSupported {
                 let format = device.activeFormat
@@ -170,6 +179,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.isReady = true
                 self.cinematicSupported = cinematicCapability.0
                 self.portraitSupported = portraitAvailable
+                self.rawCaptureSupported = rawAvailable
+                if !rawAvailable { self.rawCaptureEnabled = false }
                 self.simulatedApertureRange = cinematicCapability.1...cinematicCapability.2
                 self.simulatedAperture = cinematicCapability.3
                 self.refreshZoomPresets(for: device)
@@ -331,11 +342,26 @@ final class CameraManager: NSObject, ObservableObject {
 
     func takePhoto() {
         guard isReady, !isRecording else { return }
-        let settings = AVCapturePhotoSettings()
+        let rawType = rawCaptureEnabled
+            ? (photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+                photoOutput.isAppleProRAWPixelFormat($0)
+            }) ?? photoOutput.availableRawPhotoPixelFormatTypes.first)
+            : nil
+
+        let settings: AVCapturePhotoSettings
+        if let rawType {
+            settings = AVCapturePhotoSettings(rawPixelFormatType: rawType)
+        } else {
+            settings = AVCapturePhotoSettings()
+        }
+
         settings.photoQualityPrioritization = .quality
-        settings.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
+        settings.isDepthDataDeliveryEnabled =
+            !rawCaptureEnabled && photoOutput.isDepthDataDeliveryEnabled
         settings.isPortraitEffectsMatteDeliveryEnabled =
-            captureMode == .portrait && photoOutput.isPortraitEffectsMatteDeliveryEnabled
+            !rawCaptureEnabled &&
+            captureMode == .portrait &&
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         if activeDevice?.hasFlash == true {
             switch flashMode {
@@ -415,6 +441,14 @@ final class CameraManager: NSObject, ObservableObject {
             self.photoOutput.isPortraitEffectsMatteDeliveryEnabled =
                 self.photoOutput.isPortraitEffectsMatteDeliverySupported
             let portraitAvailable = self.photoOutput.isPortraitEffectsMatteDeliverySupported
+
+            let proRAWAvailable = self.photoOutput.isAppleProRAWSupported
+            if proRAWAvailable && !self.photoOutput.isAppleProRAWEnabled {
+                self.photoOutput.isAppleProRAWEnabled = true
+            } else if !proRAWAvailable && self.photoOutput.isAppleProRAWEnabled {
+                self.photoOutput.isAppleProRAWEnabled = false
+            }
+            let rawAvailable = !self.photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
             self.session.commitConfiguration()
 
             var apertureRange: ClosedRange<Float> = 2...16
@@ -436,6 +470,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.zoomFactor = 1
                 self.cinematicSupported = cinematicAvailable
                 self.portraitSupported = portraitAvailable
+                self.rawCaptureSupported = rawAvailable
+                if !rawAvailable { self.rawCaptureEnabled = false }
                 self.simulatedApertureRange = apertureRange
                 self.simulatedAperture = aperture
                 if self.captureMode == .cinematic && !keepCinematic {
@@ -521,7 +557,7 @@ final class CameraManager: NSObject, ObservableObject {
         availableZoomPresets = valid.isEmpty ? [1] : valid
     }
 
-    private func savePhotoData(_ data: Data) {
+    private func savePhotoData(_ data: Data, thumbnail: UIImage? = nil) {
         let save: () -> Void = { [weak self] in
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
@@ -529,7 +565,7 @@ final class CameraManager: NSObject, ObservableObject {
             }) { success, error in
                 DispatchQueue.main.async {
                     if success {
-                        self?.lastPhoto = UIImage(data: data)
+                        self?.lastPhoto = thumbnail ?? UIImage(data: data)
                     } else {
                         self?.errorMessage = error?.localizedDescription ?? "Could not save the photo."
                     }
@@ -585,7 +621,8 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
             return
         }
-        savePhotoData(data)
+        let thumbnail = photo.previewCGImageRepresentation().map { UIImage(cgImage: $0) }
+        savePhotoData(data, thumbnail: thumbnail)
     }
 }
 
