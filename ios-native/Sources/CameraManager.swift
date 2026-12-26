@@ -192,8 +192,8 @@ final class CameraManager: NSObject, ObservableObject {
 
         guard let coordinator = rotationCoordinator else { return }
 
-        // Apply both initial values before observing changes. Apple delivers
-        // these KVO updates on the main queue, so apply them synchronously.
+        // Apply the initial angles immediately, then marshal every observation
+        // update to the main queue before touching preview/output connections.
         applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
         applyCaptureRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
 
@@ -366,24 +366,23 @@ final class CameraManager: NSObject, ObservableObject {
             guard let newDevice = self.makeCamera(position: newPosition),
                   let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
 
+            self.session.beginConfiguration()
+
             var keepCinematic = false
             if #available(iOS 26.0, *) {
-                keepCinematic = self.captureMode == .cinematic && newInput.isCinematicVideoCaptureSupported
+                let format = newDevice.activeFormat
+                let minimum = format.minSimulatedAperture
+                let maximum = format.maxSimulatedAperture
+                keepCinematic = self.captureMode == .cinematic
+                    && newInput.isCinematicVideoCaptureSupported
+                    && minimum > 0
+                    && maximum >= minimum
                 if keepCinematic {
                     newInput.isCinematicVideoCaptureEnabled = true
-                    let format = newDevice.activeFormat
-                    let minimum = format.minSimulatedAperture
-                    let maximum = format.maxSimulatedAperture
-                    if minimum > 0 && maximum >= minimum {
-                        newInput.simulatedAperture = min(max(self.simulatedAperture, minimum), maximum)
-                    } else {
-                        keepCinematic = false
-                        newInput.isCinematicVideoCaptureEnabled = false
-                    }
+                    newInput.simulatedAperture = min(max(self.simulatedAperture, minimum), maximum)
                 }
             }
 
-            self.session.beginConfiguration()
             if let oldInput = self.videoInput {
                 self.session.removeInput(oldInput)
             }
@@ -408,7 +407,7 @@ final class CameraManager: NSObject, ObservableObject {
                 let format = newDevice.activeFormat
                 let minimum = format.minSimulatedAperture
                 let maximum = format.maxSimulatedAperture
-                if minimum > 0 && maximum >= minimum {
+                if newInput.isCinematicVideoCaptureSupported && minimum > 0 && maximum >= minimum {
                     apertureRange = minimum...maximum
                     aperture = min(max(self.simulatedAperture, minimum), maximum)
                     cinematicAvailable = true
