@@ -278,7 +278,7 @@ static void TestPcOffloadEffects() {
     // Warm skin-colored oval center + sharp corner checkerboard to verify blur & opaque alpha
     for (int y = 0; y < 360; ++y) {
         for (int x = 0; x < 640; ++x) {
-            if (x < 160 && y < 120) frame[(size_t)y * 640 + x] = ((x + y) & 1) ? 0xFFFFFFFFu : 0xFF000000u;
+            if (x < 160 && y < 120) frame[(size_t)y * 640 + x] = (((x >> 3) + (y >> 3)) & 1) ? 0xFFFFFFFFu : 0xFF000000u;
             int dx = x - 320, dy = y - 160;
             if (dx * dx + dy * dy < 60 * 60) frame[(size_t)y * 640 + x] = 0xFFCC9977u;
         }

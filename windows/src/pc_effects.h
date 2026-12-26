@@ -52,14 +52,18 @@ public:
 
         float sumX = 0.0f, sumY = 0.0f, sumW = 0.0f;
         for (int y = 0; y < sh; ++y) {
-            int sy = std::min(h - 1, (y * h) / sh);
-            const uint32_t* srow = bgra.data() + (size_t)sy * w;
+            int sy0 = std::min(h - 1, (y * h) / sh);
+            int sy1 = std::min(h - 1, sy0 + std::max(1, h / (sh * 2)));
+            const uint32_t* srow0 = bgra.data() + (size_t)sy0 * w;
+            const uint32_t* srow1 = bgra.data() + (size_t)sy1 * w;
             for (int x = 0; x < sw; ++x) {
-                int sx = std::min(w - 1, (x * w) / sw);
-                uint32_t p = srow[sx];
-                float r = (float)((p >> 16) & 255) * (1.0f / 255.0f);
-                float g = (float)((p >> 8) & 255) * (1.0f / 255.0f);
-                float b = (float)(p & 255) * (1.0f / 255.0f);
+                int sx0 = std::min(w - 1, (x * w) / sw);
+                int sx1 = std::min(w - 1, sx0 + std::max(1, w / (sw * 2)));
+                // 2x2 area average avoids aliasing shimmer on 4K hair/fabric detail
+                uint32_t p0 = srow0[sx0], p1 = srow0[sx1], p2 = srow1[sx0], p3 = srow1[sx1];
+                float r = (float)(((p0 >> 16) & 255) + ((p1 >> 16) & 255) + ((p2 >> 16) & 255) + ((p3 >> 16) & 255)) * (0.25f / 255.0f);
+                float g = (float)(((p0 >> 8) & 255)  + ((p1 >> 8) & 255)  + ((p2 >> 8) & 255)  + ((p3 >> 8) & 255))  * (0.25f / 255.0f);
+                float b = (float)((p0 & 255)         + (p1 & 255)         + (p2 & 255)         + (p3 & 255))         * (0.25f / 255.0f);
                 size_t idx = ((size_t)y * sw + x) * 3;
                 small_[idx] = r; small_[idx + 1] = g; small_[idx + 2] = b;
 
