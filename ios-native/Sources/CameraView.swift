@@ -120,6 +120,9 @@ struct CameraView: View {
 
             Button {
                 camera.rawCaptureEnabled.toggle()
+                if camera.rawCaptureEnabled {
+                    camera.livePhotoEnabled = false
+                }
             } label: {
                 Text("RAW")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
@@ -134,6 +137,26 @@ struct CameraView: View {
             .disabled(!camera.rawCaptureSupported || camera.captureMode.recordsVideo || camera.captureMode == .portrait)
             .opacity((!camera.rawCaptureSupported || camera.captureMode.recordsVideo || camera.captureMode == .portrait) ? 0.35 : 1)
             .accessibilityLabel(camera.rawCaptureEnabled ? "RAW capture on" : "RAW capture off")
+
+            Button {
+                camera.livePhotoEnabled.toggle()
+                if camera.livePhotoEnabled {
+                    camera.rawCaptureEnabled = false
+                }
+            } label: {
+                Text("LIVE")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(0.5)
+                    .foregroundStyle(camera.livePhotoEnabled ? .black : .white)
+                    .frame(width: 42, height: 42)
+                    .background(
+                        camera.livePhotoEnabled ? Color.yellow : Color.black.opacity(0.35),
+                        in: Circle()
+                    )
+            }
+            .disabled(!camera.livePhotoSupported || camera.captureMode.recordsVideo || camera.rawCaptureEnabled)
+            .opacity((!camera.livePhotoSupported || camera.captureMode.recordsVideo || camera.rawCaptureEnabled) ? 0.35 : 1)
+            .accessibilityLabel(camera.livePhotoEnabled ? "Live Photo on" : "Live Photo off")
 
             Button {
                 gridEnabled.toggle()
@@ -283,7 +306,7 @@ struct CameraView: View {
                     }
                 }
             }
-            .disabled(!camera.isReady)
+            .disabled(!camera.isReady || camera.isCapturingPhoto)
             .accessibilityLabel(!camera.captureMode.recordsVideo ? "Take photo" :
                                 (camera.isRecording ? "Stop recording" : "Start recording"))
 
