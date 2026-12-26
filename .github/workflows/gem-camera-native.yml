@@ -14,13 +14,17 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Select Xcode
-        run: xcodebuild -version
+      - name: Inspect Apple build environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun simctl list devices available
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -39,13 +43,18 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Run unit tests
+      - name: Run unit tests on an available iPhone simulator
         run: |
+          DEVICE_ID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); devices=[x for group in d["devices"].values() for x in group if x["isAvailable"] and x["name"].startswith("iPhone")]; preferred=next((x for x in devices if "Pro Max" in x["name"]), None); print((preferred or (devices[0] if devices else {})).get("udid", ""))')"
+          if [ -z "$DEVICE_ID" ]; then
+            echo "No available iPhone simulator was found."
+            exit 1
+          fi
           xcodebuild \
             -project ios-native/GemCameraNative.xcodeproj \
             -scheme GemCameraNative \
             -sdk iphonesimulator \
-            -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
             CODE_SIGNING_ALLOWED=NO \
             test
 
