@@ -1,0 +1,447 @@
+import AVFoundation
+import Combine
+import Photos
+import UIKit
+
+enum CameraCaptureMode: String, CaseIterable, Identifiable {
+    case photo = "PHOTO"
+    case video = "VIDEO"
+
+    var id: String { rawValue }
+}
+
+enum CameraFlashMode: String, CaseIterable {
+    case off = "OFF"
+    case auto = "AUTO"
+    case on = "ON"
+
+    var symbol: String {
+        switch self {
+        case .off: return "bolt.slash"
+        case .auto: return "bolt.badge.a"
+        case .on: return "bolt.fill"
+        }
+    }
+
+    var next: CameraFlashMode {
+        switch self {
+        case .off: return .auto
+        case .auto: return .on
+        case .on: return .off
+        }
+    }
+}
+
+final class CameraManager: NSObject, ObservableObject {
+    let session = AVCaptureSession()
+
+    @Published private(set) var isReady = false
+    @Published private(set) var permissionDenied = false
+    @Published private(set) var isRecording = false
+    @Published private(set) var currentPosition: AVCaptureDevice.Position = .back
+    @Published private(set) var availableZoomPresets: [Double] = [0.5, 1, 2, 4, 8]
+    @Published private(set) var zoomFactor: Double = 1
+    @Published private(set) var lastPhoto: UIImage?
+    @Published var captureMode: CameraCaptureMode = .photo
+    @Published var flashMode: CameraFlashMode = .auto
+    @Published var exposureBias: Float = 0
+    @Published var errorMessage: String?
+
+    private let sessionQueue = DispatchQueue(label: "com.mindgrind48hash.gemcamera.session")
+    private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private var videoInput: AVCaptureDeviceInput?
+    private var audioInput: AVCaptureDeviceInput?
+    private var activeDevice: AVCaptureDevice?
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var previewRotationObservation: NSKeyValueObservation?
+    private var captureRotationObservation: NSKeyValueObservation?
+
+    func start() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            requestMicrophoneAndConfigure()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    self.permissionDenied = !granted
+                }
+                if granted {
+                    self.requestMicrophoneAndConfigure()
+                }
+            }
+        default:
+            DispatchQueue.main.async { self.permissionDenied = true }
+        }
+    }
+
+    private func requestMicrophoneAndConfigure() {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                self?.configureSession()
+            }
+        } else {
+            configureSession()
+        }
+    }
+
+    private func configureSession() {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isReady else { return }
+
+            self.session.beginConfiguration()
+            self.session.sessionPreset = .photo
+
+            guard let device = self.makeCamera(position: .back),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  self.session.canAddInput(input) else {
+                self.session.commitConfiguration()
+                DispatchQueue.main.async {
+                    self.errorMessage = "The back camera could not be opened."
+                }
+                return
+            }
+
+            self.session.addInput(input)
+            self.videoInput = input
+            self.activeDevice = device
+
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+               let microphone = AVCaptureDevice.default(for: .audio),
+               let input = try? AVCaptureDeviceInput(device: microphone),
+               self.session.canAddInput(input) {
+                self.session.addInput(input)
+                self.audioInput = input
+            }
+
+            if self.session.canAddOutput(self.photoOutput) {
+                self.session.addOutput(self.photoOutput)
+                self.photoOutput.maxPhotoQualityPrioritization = .quality
+                self.photoOutput.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliverySupported
+            }
+
+            if self.session.canAddOutput(self.movieOutput) {
+                self.session.addOutput(self.movieOutput)
+            }
+
+            self.session.commitConfiguration()
+            self.session.startRunning()
+
+            DispatchQueue.main.async {
+                self.currentPosition = .back
+                self.isReady = true
+                self.refreshZoomPresets(for: device)
+                self.updateRotationCoordinator()
+            }
+        }
+    }
+
+    private func makeCamera(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        if position == .front {
+            return AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        }
+        return AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        layer.session = session
+        layer.videoGravity = .resizeAspectFill
+        updateRotationCoordinator()
+    }
+
+    private func updateRotationCoordinator() {
+        guard let device = activeDevice, let layer = previewLayer else { return }
+
+        previewRotationObservation = nil
+        captureRotationObservation = nil
+        rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+
+        guard let coordinator = rotationCoordinator else { return }
+
+        previewRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.initial, .new]
+        ) { [weak layer] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            DispatchQueue.main.async {
+                guard let connection = layer?.connection,
+                      connection.isVideoRotationAngleSupported(angle) else { return }
+                connection.videoRotationAngle = angle
+                if connection.isVideoMirroringSupported {
+                    connection.automaticallyAdjustsVideoMirroring = true
+                }
+            }
+        }
+
+        captureRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelCapture,
+            options: [.initial, .new]
+        ) { [weak self] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+            DispatchQueue.main.async {
+                self?.applyCaptureRotation(angle)
+            }
+        }
+    }
+
+    private func applyCaptureRotation(_ angle: CGFloat) {
+        if let connection = photoOutput.connection(with: .video),
+           connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
+        if let connection = movieOutput.connection(with: .video),
+           connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
+    }
+
+    func takePhoto() {
+        guard isReady, !isRecording else { return }
+        let settings = AVCapturePhotoSettings()
+        settings.photoQualityPrioritization = .quality
+        settings.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
+        if activeDevice?.hasFlash == true {
+            switch flashMode {
+            case .off: settings.flashMode = .off
+            case .auto: settings.flashMode = .auto
+            case .on: settings.flashMode = .on
+            }
+        }
+        if let coordinator = rotationCoordinator {
+            applyCaptureRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
+        }
+        photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    func toggleRecording() {
+        guard isReady else { return }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            } else {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("GemCamera-\(UUID().uuidString).mov")
+                if let coordinator = self.rotationCoordinator {
+                    let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+                    if let connection = self.movieOutput.connection(with: .video),
+                       connection.isVideoRotationAngleSupported(angle) {
+                        connection.videoRotationAngle = angle
+                    }
+                }
+                self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            }
+        }
+    }
+
+    func switchCamera() {
+        guard isReady, !isRecording else { return }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let newPosition: AVCaptureDevice.Position = self.currentPosition == .back ? .front : .back
+            guard let newDevice = self.makeCamera(position: newPosition),
+                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
+
+            self.session.beginConfiguration()
+            if let oldInput = self.videoInput {
+                self.session.removeInput(oldInput)
+            }
+
+            guard self.session.canAddInput(newInput) else {
+                if let oldInput = self.videoInput, self.session.canAddInput(oldInput) {
+                    self.session.addInput(oldInput)
+                }
+                self.session.commitConfiguration()
+                return
+            }
+
+            self.session.addInput(newInput)
+            self.videoInput = newInput
+            self.activeDevice = newDevice
+            self.session.commitConfiguration()
+
+            DispatchQueue.main.async {
+                self.currentPosition = newPosition
+                self.zoomFactor = 1
+                self.refreshZoomPresets(for: newDevice)
+                self.updateRotationCoordinator()
+            }
+        }
+    }
+
+    func setZoom(_ factor: Double) {
+        guard let device = activeDevice else { return }
+        let target = min(max(factor, Double(device.minAvailableVideoZoomFactor)),
+                         Double(device.activeFormat.videoMaxZoomFactor))
+        sessionQueue.async { [weak self] in
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = CGFloat(target)
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self?.zoomFactor = target
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.errorMessage = "Zoom could not be changed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func setExposure(_ bias: Float) {
+        guard let device = activeDevice else { return }
+        let value = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
+        sessionQueue.async { [weak self] in
+            do {
+                try device.lockForConfiguration()
+                device.setExposureTargetBias(value)
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self?.exposureBias = value
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.errorMessage = "Exposure could not be changed."
+                }
+            }
+        }
+    }
+
+    func focus(at layerPoint: CGPoint) {
+        guard let device = activeDevice, let layer = previewLayer else { return }
+        let point = layer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+        sessionQueue.async {
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+            } catch {
+                // Focus remains on the last valid camera setting.
+            }
+        }
+    }
+
+    func cycleFlash() {
+        flashMode = flashMode.next
+    }
+
+    private func refreshZoomPresets(for device: AVCaptureDevice) {
+        let maxZoom = Double(device.activeFormat.videoMaxZoomFactor)
+        let minZoom = Double(device.minAvailableVideoZoomFactor)
+        let candidates: [Double] = currentPosition == .back ? [0.5, 1, 2, 4, 8] : [1, 2]
+        let valid = candidates.filter { $0 >= minZoom && $0 <= maxZoom }
+        availableZoomPresets = valid.isEmpty ? [1] : valid
+    }
+
+    private func savePhotoData(_ data: Data) {
+        let save: () -> Void = { [weak self] in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, data: data, options: nil)
+            }) { success, error in
+                DispatchQueue.main.async {
+                    if success {
+                        self?.lastPhoto = UIImage(data: data)
+                    } else {
+                        self?.errorMessage = error?.localizedDescription ?? "Could not save the photo."
+                    }
+                }
+            }
+        }
+
+        switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
+        case .authorized, .limited:
+            save()
+        case .notDetermined:
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                if status == .authorized || status == .limited {
+                    save()
+                } else {
+                    DispatchQueue.main.async {
+                        self?.errorMessage = "Allow Gem Camera to add photos in Settings."
+                    }
+                }
+            }
+        default:
+            errorMessage = "Allow Gem Camera to add photos in Settings."
+        }
+    }
+
+    private func saveVideo(at url: URL) {
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+        }) { [weak self] success, error in
+            try? FileManager.default.removeItem(at: url)
+            DispatchQueue.main.async {
+                if !success {
+                    self?.errorMessage = error?.localizedDescription ?? "Could not save the video."
+                }
+            }
+        }
+    }
+}
+
+extension CameraManager: AVCapturePhotoCaptureDelegate {
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishProcessingPhoto photo: AVCapturePhoto,
+                     error: Error?) {
+        if let error {
+            DispatchQueue.main.async {
+                self.errorMessage = error.localizedDescription
+            }
+            return
+        }
+        guard let data = photo.fileDataRepresentation() else {
+            DispatchQueue.main.async {
+                self.errorMessage = "The camera returned an empty photo."
+            }
+            return
+        }
+        savePhotoData(data)
+    }
+}
+
+extension CameraManager: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(_ output: AVCaptureFileOutput,
+                    didStartRecordingTo fileURL: URL,
+                    from connections: [AVCaptureConnection]) {
+        DispatchQueue.main.async {
+            self.isRecording = true
+        }
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput,
+                    didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection],
+                    error: Error?) {
+        DispatchQueue.main.async {
+            self.isRecording = false
+        }
+
+        let recordingSucceeded = error == nil ||
+            ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
+
+        if recordingSucceeded {
+            saveVideo(at: outputFileURL)
+        } else {
+            try? FileManager.default.removeItem(at: outputFileURL)
+            DispatchQueue.main.async {
+                self.errorMessage = error?.localizedDescription ?? "Video recording failed."
+            }
+        }
+    }
+}
