@@ -188,9 +188,9 @@ final class CameraManager: NSObject, ObservableObject {
             let minShutter = CMTimeGetSeconds(format.minExposureDuration)
             let maxShutter = CMTimeGetSeconds(format.maxExposureDuration)
             let manualExposureAvailable = device.isExposureModeSupported(.custom) &&
-                minISO > 0 && maxISO >= minISO &&
+                minISO > 0 && maxISO > minISO &&
                 minShutter.isFinite && maxShutter.isFinite &&
-                minShutter > 0 && maxShutter >= minShutter
+                minShutter > 0 && maxShutter > minShutter
             let manualFocusAvailable = device.isLockingFocusWithCustomLensPositionSupported
             let initialISO = min(max(device.iso, minISO), maxISO)
             let initialShutter = min(max(CMTimeGetSeconds(device.exposureDuration), minShutter), maxShutter)
@@ -685,7 +685,7 @@ final class CameraManager: NSObject, ObservableObject {
                 device.unlockForConfiguration()
             } catch {
                 DispatchQueue.main.async {
-                    self.errorMessage = "Manual exposure could not be changed: \\(error.localizedDescription)"
+                    self.errorMessage = "Manual exposure could not be changed: \(error.localizedDescription)"
                 }
             }
         }
@@ -702,9 +702,9 @@ final class CameraManager: NSObject, ObservableObject {
             let maximumISO = format.maxISO
             let minimumSeconds = CMTimeGetSeconds(format.minExposureDuration)
             let maximumSeconds = CMTimeGetSeconds(format.maxExposureDuration)
-            guard minimumISO > 0, maximumISO >= minimumISO,
+            guard minimumISO > 0, maximumISO > minimumISO,
                   minimumSeconds.isFinite, maximumSeconds.isFinite,
-                  minimumSeconds > 0, maximumSeconds >= minimumSeconds else { return }
+                  minimumSeconds > 0, maximumSeconds > minimumSeconds else { return }
 
             let iso = min(max(requestedISO, minimumISO), maximumISO)
             let seconds = min(max(requestedSeconds, minimumSeconds), maximumSeconds)
