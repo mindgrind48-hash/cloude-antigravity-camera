@@ -9,6 +9,17 @@ final class StreamEngine: ObservableObject {
     @Published var connected = false
 
     // Performance & workflow modes
+    @Published var pcOffload = false {
+        didSet {
+            guard pcOffload != oldValue, !suppress else { return }
+            effects.update { $0.pcOffload = self.pcOffload }
+            if pcOffload {
+                status = "PC Offload ON (zero phone GPU effects — locked FPS!)"
+            }
+            reconfigure()
+            sendState()
+        }
+    }
     @Published var lowestLatency = false {
         didSet {
             guard lowestLatency != oldValue, !suppress else { return }
@@ -245,10 +256,8 @@ final class StreamEngine: ObservableObject {
             self?.localRecordNote = note
             self?.sendState()
         }
-        camera.onFrame = { [weak self] pb, pts in
+        effects.onOutput = { [weak self] out, pts in
             guard let self, self.server.isConnected else { return }
-            self.countLock.lock(); self.capCount += 1; self.countLock.unlock()
-            let out = self.effects.process(pb, fps: self.fps)
             let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
             self.countLock.lock()
             let busy = self.configInFlight
@@ -261,6 +270,12 @@ final class StreamEngine: ObservableObject {
                 return
             }
             self.encoder.encode(out, pts: pts)
+        }
+        camera.onFrame = { [weak self] pb, pts in
+            guard let self, self.server.isConnected else { return }
+            self.countLock.lock(); self.capCount += 1; self.countLock.unlock()
+            // Stage 1 is now 100% NON-BLOCKING: zero-copy bypass or 1-slot async GPU mailbox!
+            self.effects.submit(pb, pts: pts, fps: self.fps)
         }
         camera.onHardwareZoom = { [weak self] v in
             guard let self else { return }
@@ -396,12 +411,13 @@ final class StreamEngine: ObservableObject {
 
     private func updateEffectsColorFlags() {
         effects.update {
+            $0.pcOffload = self.pcOffload
             $0.rawPassthrough = self.rawPassthrough
             $0.lowestLatency = self.lowestLatency
             // Capture/encoder 10-bit depth is independent of rawPassthrough!
             $0.output10Bit = self.active10Bit || (!self.lowestLatency && self.confirmedColor.is10Bit)
             $0.activeProfile = self.confirmedColor
-            $0.toneMapToRec709 = self.toneMapLog && CaptureCapabilityRules.needsRec709Conversion(self.confirmedColor)
+            $0.toneMapToRec709 = self.toneMapLog && !self.pcOffload && CaptureCapabilityRules.needsRec709Conversion(self.confirmedColor)
         }
     }
 
@@ -479,11 +495,13 @@ final class StreamEngine: ObservableObject {
         refreshColorCapabilities()
 
         let wantLens = lens
-        let wantCin = cinematic
+        // When PC Offload is ON, turn OFF hardware Cinematic on iPhone so phone drops zero FPS
+        // and sends a crisp zero-delay stream; PC simulates Cinematic bokeh & retouch on RTX/CPU!
+        let wantCin = pcOffload ? false : cinematic
         let wantMode = mode
         let wantFps = fps
         let wantColor = colorProfile
-        let wantRaw = rawPassthrough
+        let wantRaw = pcOffload ? true : rawPassthrough
         let wantLowLat = lowestLatency
         let wantMirror = mirrored
 
@@ -576,10 +594,10 @@ final class StreamEngine: ObservableObject {
             lowestLatency: lowestLatency, forceRec709Signaling: forceRec709,
             hdrUsesP3: hdrUsesP3
         )
-        // Tight low-latency send queue budget prevents stale 400ms buffering after mode switches!
-        server.sendBudgetBytes = lowestLatency
-            ? max(100_000, min(900_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.06)))
-            : max(150_000, min(1_800_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.14)))
+        // Ultra-tight send queue budget eliminates stale multi-frame buffering!
+        server.sendBudgetBytes = (lowestLatency || pcOffload)
+            ? max(96_000, min(750_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.05)))
+            : max(140_000, min(1_200_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.10)))
         sendHello()
     }
 
@@ -587,7 +605,7 @@ final class StreamEngine: ObservableObject {
     private var streamH: Int { countLock.lock(); defer { countLock.unlock() }; return encH > 0 ? encH : mode.height }
 
     private func sendHello() {
-        let alreadyRec709 = toneMapLog && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)
+        let alreadyRec709 = toneMapLog && !pcOffload && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)
         let d: [String: Any] = [
             "v": 2,
             "name": UIDevice.current.name,
@@ -601,10 +619,11 @@ final class StreamEngine: ObservableObject {
             "colorProfile": alreadyRec709 ? "srgb" : confirmedColor.rawValue,
             "sourceProfile": confirmedColor.rawValue,
             "toneMappedOnPhone": alreadyRec709,
+            "pcOffload": pcOffload,
             "colorActive": camera.activeColorName,
             "standardHDR": standardHDRActive,
             "cinematic": cinematicActive,
-            "rawPass": rawPassthrough,
+            "rawPass": rawPassthrough || pcOffload,
             "audioRate": Int(audio.activeRate),
             "audioCh": Int(audio.activeChannels)
         ]
@@ -654,7 +673,7 @@ final class StreamEngine: ObservableObject {
 
     func resetDefaults() {
         suppress = true
-        lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = false
+        pcOffload = false; lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = false
         zoom = 1; exposureBias = 0; manualExposure = false; manualFocus = false; manualWB = false
         lockExposure = false; lockFocus = false; torchPct = 0
         background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; vignette = 0; lutIntensity = 1
@@ -704,6 +723,7 @@ final class StreamEngine: ObservableObject {
         let n = num(v)
         let b = (n ?? 0) != 0
         switch key {
+        case "pcOffload": pcOffload = b
         case "lowestLatency": lowestLatency = b
         case "colorProfile":
             if let s = v as? String {
@@ -778,6 +798,9 @@ final class StreamEngine: ObservableObject {
         countLock.unlock()
         let availLenses = Lens.allCases.filter { $0.device(cinematic: cinematic) != nil }.map(\.rawValue)
         let d: [String: Any] = [
+            "pcOffload": pcOffload,
+            "renderMs": effects.lastRenderMs,
+            "mailboxDrop": effects.droppedByMailbox,
             "lowestLatency": lowestLatency,
             "colorProfile": confirmedColor.rawValue,
             "colorProfiles": availableProfiles.map(\.rawValue),

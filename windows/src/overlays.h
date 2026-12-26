@@ -13,6 +13,7 @@
 #include "stb_image.h"
 #include "json_mini.h"
 #include "color_convert.h"
+#include "pc_effects.h"
 
 struct Lut3D {
     int size = 0;
@@ -192,10 +193,12 @@ struct SceneState {
     float pipX = 0.72f, pipY = 0.70f, pipScale = 0.24f;
     std::vector<OverlayItem> overlays;
     PcColorSettings color;
+    PcEffectsSettings pcEffects;
+    PcEffectsProcessor pcFx;
     OverlayItem privacyCache;
 
     bool NeedsCompose() const {
-        if (privacyCard || pipEnabled || color.enabled || color.toneMapLog || color.lut.size >= 2) return true;
+        if (privacyCard || pipEnabled || pcEffects.NeedsRun() || color.enabled || color.toneMapLog || color.lut.size >= 2) return true;
         for (const auto& o : overlays) if (o.visible) return true;
         return false;
     }
@@ -218,6 +221,11 @@ struct SceneState {
                             (w - privacyCache.cw) / 2, (h - privacyCache.ch) / 2, 1.0f);
             }
             return;
+        }
+
+        // PC Offload effects (simulated Cinematic bokeh, BG blur, skin retouch on desktop CPU/GPU)
+        if (pcEffects.NeedsRun()) {
+            pcFx.Apply(bgra, w, h, pcEffects);
         }
 
         // PC-side Apple Log tone-map / color grade / 3D LUT

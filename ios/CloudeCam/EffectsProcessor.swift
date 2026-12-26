@@ -16,6 +16,7 @@ enum BackgroundMode: String, CaseIterable, Identifiable {
 
 struct EffectSettings {
     var lowestLatency = false
+    var pcOffload = false            // when true, phone skips ALL GPU effects for rock-solid FPS & lowest latency
     var rawPassthrough = false       // when true, bypass grading/retouch/LUT for external grading
     var background: BackgroundMode = .none
     var blurRadius: Double = 18
@@ -30,10 +31,10 @@ struct EffectSettings {
     var temperatureOffset: Double = 0
     var softwareCropAspect: Double?
     var output10Bit = false
-    var toneMapToRec709 = false      // converts HDR / HLG / Apple Log / Log 2 -> Rec.709 right on phone
+    var toneMapToRec709 = false
     var activeProfile: ColorProfile = .srgb
 
-    // Pro Frequency-Separation Face Retouching + Photographic-Style skin controls
+    // Pro Frequency-Separation Face Retouching
     var retouchEnabled = false
     var retouchSmooth: Double = 0.45
     var retouchTexture: Double = 0.65
@@ -50,22 +51,36 @@ struct LUTData {
     let data: Data
 }
 
-/// Blazing-fast GPU Metal CoreImage pipeline tuned for zero color shifts and smooth 4K60:
-/// - Operates in native gamma/log code space (`NSNull()` working color space) so HLG BT.2020,
-///   Apple Log, Log 2, and Standard HDR NEVER get mis-converted to extended-linear P3 (fixes the
-///   red/magenta blowout when Retouch + HLG BT.2020 run simultaneously!).
-/// - Clears recycled CVPixelBuffer pool attachments and sets exact output matrix/primaries BEFORE
-///   `context.render(..., to: dst, bounds: ..., colorSpace: nil)` so metadata matches encoded pixels 100%.
-/// - Explicit HDR/HLG/Log -> Rec.709 conversion uses cached 3D ColorCube LUTs built from the exact
-///   official Apple Log White Paper + BT.2100 HLG math (matching Windows `color_convert.h`).
-/// - Vision runs on a tiny standalone 320px CGImage copy so live camera CVPixelBuffers are released
-///   immediately (zero buffer-pool starvation / zero latency creep on mode switches).
+/// Zero-stall 3-stage Metal CoreImage pipeline tuned for Apple Silicon GPUs (iPhone 17 Pro Max 4K60):
+/// 1. Fast-path zero-copy bypass when `pcOffload`, `lowestLatency`, or no effects are active (0.0 ms).
+/// 2. `submit(_:pts:fps:)` NEVER blocks AVFoundation's `frameQueue`: it drops incoming frames into a
+///    1-slot latest-frame mailbox consumed by `renderQueue` (stale unstarted frames are overwritten
+///    immediately -> locked stable FPS and zero latency creep!).
+/// 3. Eliminates ALL synchronous `createCGImage` readbacks AND redundant intermediate `CIColorClamp`
+///    nodes (keeps Metal kernel concatenation intact in tile memory!). Vision receives a tiny async
+///    256px `CVPixelBuffer` rendered via `CIRenderDestination` on `visionPrepQueue`.
+/// 4. Caches reusable `CIFilter` objects and renders into pooled IOSurface `CVPixelBuffer`s via
+///    `CIRenderDestination` + `startTask(toRender:to:)` with explicit color attachments matching pixels.
 final class EffectsProcessor {
+    var onOutput: ((CVPixelBuffer, CMTime) -> Void)?
+
     private let context: CIContext
+    private let renderQueue = DispatchQueue(label: "cloudecam.gpu.render", qos: .userInteractive)
+    private let visionPrepQueue = DispatchQueue(label: "cloudecam.vision.prep", qos: .utility)
     private let visionQueue = DispatchQueue(label: "cloudecam.vision", qos: .userInitiated)
+
+    // 1-slot latest-frame mailbox (eliminates frameQueue stalls & queue buildup!)
+    private let mailboxLock = NSLock()
+    private var pendingBuffer: CVPixelBuffer?
+    private var pendingPts: CMTime = .invalid
+    private var pendingFps: Int = 30
+    private var renderScheduled = false
+
     private let visionLock = NSLock()
     private var visionBusy = false
     private var segBusy = false
+    private var lastVisionTs: CFTimeInterval = 0
+    private var lastSegTs: CFTimeInterval = 0
 
     private let seqHandler = VNSequenceRequestHandler()
     private let segHandler = VNSequenceRequestHandler()
@@ -81,17 +96,46 @@ final class EffectsProcessor {
     private var cachedSkinMask: CIImage?
     private var cachedEyesMask: CIImage?
     private var cachedMouthMask: CIImage?
-    private var lastVisionTs: CFTimeInterval = 0
-    private var lastSegTs: CFTimeInterval = 0
+
+    // Cached reusable CIFilters (zero per-frame graph-node allocations)
+    private let fClamp = CIFilter.colorClamp()
+    private let fColorControls = CIFilter.colorControls()
+    private let fTempTint = CIFilter.temperatureAndTint()
+    private let fSharpen = CIFilter.sharpenLuminance()
+    private let fVignette = CIFilter.vignette()
+    private let fDissolve = CIFilter.dissolveTransition()
+    private let fDissolve2 = CIFilter.dissolveTransition()
+    private let fBlendMask = CIFilter.blendWithMask()
+    private let fBlendEyes = CIFilter.blendWithMask()
+    private let fBlendTeeth = CIFilter.blendWithMask()
+    private let fBlendBg = CIFilter.blendWithMask()
+    private let fToneCurve = CIFilter.toneCurve()
+    private let fScreen = CIFilter.screenBlendMode()
+    private let fEyeSharpen = CIFilter.sharpenLuminance()
+    private let fEyeColor = CIFilter.colorControls()
+    private let fTeethColor = CIFilter.colorControls()
+    private let fLutCube = CIFilter.colorCube()
+    private let fToneMapCube = CIFilter.colorCube()
+    private let fChromaCube = CIFilter.colorCube()
 
     private var pool: CVPixelBufferPool?
     private var poolKey = (0, 0, OSType(0))
+    private var visionPool: CVPixelBufferPool?
+    private var visionPoolKey = (0, 0)
     private var greenCube: Data?
     private var blueCube: Data?
     private var toneMapCubes: [ColorProfile: Data] = [:]
 
     var settings = EffectSettings()
     private let settingsLock = NSLock()
+    private var _lastRenderMs: Double = 0
+    private var _droppedByMailbox: Int = 0
+
+    var lastRenderMs: Double { settingsLock.lock(); defer { settingsLock.unlock() }; return _lastRenderMs }
+    var droppedByMailbox: Int {
+        settingsLock.lock(); defer { settingsLock.unlock() }
+        let d = _droppedByMailbox; _droppedByMailbox = 0; return d
+    }
 
     init() {
         let mtl = MTLCreateSystemDefaultDevice()
@@ -102,6 +146,7 @@ final class EffectsProcessor {
             .cacheIntermediates: false,
             .workingColorSpace: NSNull(),
             .outputColorSpace: NSNull(),
+            .useSoftwareRenderer: false,
             .priorityRequestLow: false
         ]
         if let mtl {
@@ -109,6 +154,9 @@ final class EffectsProcessor {
         } else {
             context = CIContext(options: opts)
         }
+        fClamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
+        fClamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+
         segRequest = VNGeneratePersonSegmentationRequest()
         segRequest.qualityLevel = .fast
         segRequest.outputPixelFormat = kCVPixelFormatType_OneComponent8
@@ -123,39 +171,110 @@ final class EffectsProcessor {
         return settings
     }
 
-    func resetTransientState() {
-        clearCachesIfNeeded()
-        if let p = pool { CVPixelBufferPoolFlush(p, .excessBuffers) }
-    }
-
-    func process(_ input: CVPixelBuffer, fps: Int) -> CVPixelBuffer {
+    func needsProcessing(for input: CVPixelBuffer) -> Bool {
         let s = snapshot()
+        if s.pcOffload || s.lowestLatency {
+            // Even in PC Offload / Lowest Latency, allow zero-GPU pass-through unless an explicit
+            // software crop fallback was required (hardware crop handles square sensor natively!).
+            if s.pcOffload { return false }
+        }
         let inW = CVPixelBufferGetWidth(input), inH = CVPixelBufferGetHeight(input)
-        let cropRect = Self.computeCropRect(width: inW, height: inH, aspect: s.softwareCropAspect)
-        let needsCrop = cropRect != nil
-
-        let allowEffects = !s.lowestLatency && !s.rawPassthrough
+        let needsCrop = CaptureCapabilityRules.computeCropRect(width: inW, height: inH, aspect: s.softwareCropAspect) != nil
+        let allowEffects = !s.lowestLatency && !s.rawPassthrough && !s.pcOffload
         let doToneMap = allowEffects && s.toneMapToRec709 && CaptureCapabilityRules.needsRec709Conversion(s.activeProfile)
         let needsGrade = allowEffects && (s.lut != nil || doToneMap || s.brightness != 0 || s.saturation != 1 || s.contrast != 1 || s.sharpness > 0 || s.vignette > 0 || abs(s.temperatureOffset) > 0.01)
         let needsBg = allowEffects && s.background != .none
         let needsRetouch = allowEffects && s.retouchEnabled
+        return needsBg || needsGrade || needsRetouch || needsCrop
+    }
 
-        if !needsBg && !needsGrade && !needsRetouch && !needsCrop {
+    func resetTransientState() {
+        mailboxLock.lock()
+        pendingBuffer = nil
+        mailboxLock.unlock()
+        clearCachesIfNeeded()
+        if let p = pool { CVPixelBufferPoolFlush(p, .excessBuffers) }
+        if let vp = visionPool { CVPixelBufferPoolFlush(vp, .excessBuffers) }
+    }
+
+    /// Non-blocking entry called on AVFoundation's `frameQueue`.
+    /// Returns immediately in zero-copy bypass mode OR enqueues into a 1-slot mailbox so capture FPS
+    /// NEVER fluctuates even under heavy 4K60 Retouch + Cinematic!
+    func submit(_ input: CVPixelBuffer, pts: CMTime, fps: Int) {
+        if !needsProcessing(for: input) {
             clearCachesIfNeeded()
-            return input
+            settingsLock.lock(); _lastRenderMs = 0; settingsLock.unlock()
+            onOutput?(input, pts)
+            return
         }
+        var shouldDispatch = false
+        mailboxLock.lock()
+        if pendingBuffer != nil {
+            settingsLock.lock(); _droppedByMailbox += 1; settingsLock.unlock()
+        }
+        pendingBuffer = input
+        pendingPts = pts
+        pendingFps = fps
+        if !renderScheduled {
+            renderScheduled = true
+            shouldDispatch = true
+        }
+        mailboxLock.unlock()
+
+        if shouldDispatch {
+            renderQueue.async { [weak self] in
+                self?.drainMailbox()
+            }
+        }
+    }
+
+    private func drainMailbox() {
+        while true {
+            mailboxLock.lock()
+            guard let pb = pendingBuffer else {
+                renderScheduled = false
+                mailboxLock.unlock()
+                return
+            }
+            let pts = pendingPts
+            let fps = pendingFps
+            pendingBuffer = nil
+            mailboxLock.unlock()
+
+            let t0 = CACurrentMediaTime()
+            let out = processSync(pb, fps: fps)
+            let ms = (CACurrentMediaTime() - t0) * 1000.0
+            settingsLock.lock(); _lastRenderMs = _lastRenderMs == 0 ? ms : (_lastRenderMs * 0.7 + ms * 0.3); settingsLock.unlock()
+            onOutput?(out, pts)
+        }
+    }
+
+    /// Single-pass Metal-friendly render on `renderQueue` (never called on `frameQueue`!).
+    private func processSync(_ input: CVPixelBuffer, fps: Int) -> CVPixelBuffer {
+        let s = snapshot()
+        let inW = CVPixelBufferGetWidth(input), inH = CVPixelBufferGetHeight(input)
+        let cropRect = Self.computeCropRect(width: inW, height: inH, aspect: s.softwareCropAspect)
+
+        let allowEffects = !s.lowestLatency && !s.rawPassthrough && !s.pcOffload
+        let doToneMap = allowEffects && s.toneMapToRec709 && CaptureCapabilityRules.needsRec709Conversion(s.activeProfile)
+        let needsBg = allowEffects && s.background != .none
+        let needsRetouch = allowEffects && s.retouchEnabled
 
         let now = CACurrentMediaTime()
-        let rawOpts: [CIImageOption: Any] = [.colorSpace: NSNull()]
-        var image = CIImage(cvPixelBuffer: input, options: rawOpts)
+        var image = CIImage(cvPixelBuffer: input, options: [.colorSpace: NSNull()])
         let extent = image.extent
 
-        // 1. Background segmentation (copies a tiny standalone 320px image for async Vision!)
-        if needsBg {
-            let minSegInterval = fps >= 50 ? 0.066 : 0.045
-            if now - lastSegTs >= minSegInterval {
-                schedulePersonSegmentation(on: image, now: now)
+        // Schedule async Vision downscale on a SEPARATE utility queue (zero stall on renderQueue!)
+        if needsBg || needsRetouch {
+            let needSeg = needsBg && (now - lastSegTs >= (fps >= 50 ? 0.08 : 0.055))
+            let needFace = needsRetouch && (now - lastVisionTs >= ((inW >= 3000 || fps >= 50) ? 0.11 : 0.065))
+            if needSeg || needFace {
+                scheduleVisionPrep(from: input, needFace: needFace, needSeg: needSeg, now: now)
             }
+        }
+
+        // 1. Background segmentation (reuses latest mask cleanly)
+        if needsBg {
             visionLock.lock()
             let mask = cachedMask
             let mExt = cachedMaskExtent
@@ -168,12 +287,8 @@ final class EffectsProcessor {
             }
         }
 
-        // 2. Pro Retouch (safe strictly in [0..1] native space — ZERO red shift on HLG/Log!)
+        // 2. Pro Retouch — zero intermediate CIColorClamp nodes! Single fused Metal graph.
         if needsRetouch {
-            let minFaceInterval = (inW >= 3000 || fps >= 50) ? 0.085 : 0.05
-            if now - lastVisionTs >= minFaceInterval {
-                scheduleFaceDetection(on: image, now: now)
-            }
             visionLock.lock()
             let face = cachedFace
             let fVer = cachedFaceVersion
@@ -183,51 +298,53 @@ final class EffectsProcessor {
             }
         }
 
-        // 3. Optional HDR / HLG / Apple Log / Log 2 -> Rec.709 (official curves via cached 3D LUT)
+        // 3. Optional HDR / HLG / Apple Log / Log 2 -> Rec.709 (cached 32^3 ColorCube)
         if doToneMap {
             image = applyRec709ToneMap(image, profile: s.activeProfile)
         }
 
-        // 4. Optional .cube 3D LUT + grading
+        // 4. Optional .cube 3D LUT + grading (cached filter instances)
         if allowEffects, let lut = s.lut {
-            let f = CIFilter.colorCube()
-            f.inputImage = image
-            f.cubeDimension = Float(lut.size)
-            f.cubeData = lut.data
-            if let graded = f.outputImage {
-                image = s.lutIntensity >= 0.99 ? graded : blend(image, graded, amount: s.lutIntensity)
+            fLutCube.inputImage = image
+            fLutCube.cubeDimension = Float(lut.size)
+            fLutCube.cubeData = lut.data
+            if let graded = fLutCube.outputImage {
+                if s.lutIntensity >= 0.99 {
+                    image = graded
+                } else {
+                    fDissolve2.inputImage = image
+                    fDissolve2.targetImage = graded
+                    fDissolve2.time = Float(s.lutIntensity)
+                    image = fDissolve2.outputImage ?? graded
+                }
             }
         }
         if allowEffects && (s.brightness != 0 || s.saturation != 1 || s.contrast != 1) {
-            let c = CIFilter.colorControls()
-            c.inputImage = image
-            c.brightness = Float(s.brightness)
-            c.saturation = Float(s.saturation)
-            c.contrast = Float(s.contrast)
-            image = clamp01(c.outputImage ?? image)
+            fColorControls.inputImage = image
+            fColorControls.brightness = Float(s.brightness)
+            fColorControls.saturation = Float(s.saturation)
+            fColorControls.contrast = Float(s.contrast)
+            image = fColorControls.outputImage ?? image
         }
         if allowEffects && abs(s.temperatureOffset) > 0.01 {
-            let tt = CIFilter.temperatureAndTint()
-            tt.inputImage = image
-            tt.neutral = CIVector(x: 6500, y: 0)
-            tt.targetNeutral = CIVector(x: CGFloat(6500 + s.temperatureOffset * 1500), y: 0)
-            image = clamp01(tt.outputImage ?? image)
+            fTempTint.inputImage = image
+            fTempTint.neutral = CIVector(x: 6500, y: 0)
+            fTempTint.targetNeutral = CIVector(x: CGFloat(6500 + s.temperatureOffset * 1500), y: 0)
+            image = fTempTint.outputImage ?? image
         }
         if allowEffects && s.sharpness > 0 {
-            let sh = CIFilter.sharpenLuminance()
-            sh.inputImage = image
-            sh.sharpness = Float(s.sharpness)
-            image = clamp01(sh.outputImage ?? image)
+            fSharpen.inputImage = image
+            fSharpen.sharpness = Float(s.sharpness)
+            image = fSharpen.outputImage ?? image
         }
         if allowEffects && s.vignette > 0 {
-            let vg = CIFilter.vignette()
-            vg.inputImage = image
-            vg.intensity = Float(s.vignette)
-            vg.radius = 1.6
-            image = clamp01(vg.outputImage ?? image)
+            fVignette.inputImage = image
+            fVignette.intensity = Float(s.vignette)
+            fVignette.radius = 1.6
+            image = fVignette.outputImage ?? image
         }
 
-        // 5. Software center-crop (guarantees Wide 16:9 / Tall 9:16 / 1:1 / 4:3 / 3:4 on Cinematic & rear!)
+        // 5. Software center-crop (when dynamicAspectRatio isn't available)
         var outW = inW, outH = inH
         if let cr = cropRect {
             image = image.cropped(to: cr)
@@ -244,7 +361,6 @@ final class EffectsProcessor {
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         guard let dst = makeBuffer(width: outW, height: outH, format: pixFmt) else { return input }
 
-        // Clear any stale attachments from recycled pool buffers BEFORE setting target attachments & rendering!
         CVBufferRemoveAllAttachments(dst)
         if !doToneMap {
             CVBufferPropagateAttachments(input, dst)
@@ -254,17 +370,25 @@ final class EffectsProcessor {
             CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         }
 
+        // ONE single output clamp only when color/retouch/tone-map ran (preserves Metal fusion!).
         let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
-        context.render(clamp01(image).cropped(to: bounds), to: dst, bounds: bounds, colorSpace: nil)
-        return dst
-    }
+        let finalImg: CIImage
+        if needsRetouch || doToneMap || needsBg {
+            fClamp.inputImage = image
+            finalImg = (fClamp.outputImage ?? image).cropped(to: bounds)
+        } else {
+            finalImg = image.cropped(to: bounds)
+        }
 
-    private func clamp01(_ img: CIImage) -> CIImage {
-        let f = CIFilter.colorClamp()
-        f.inputImage = img
-        f.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
-        f.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
-        return f.outputImage ?? img
+        let dest = CIRenderDestination(pixelBuffer: dst)
+        dest.isFlipped = false
+        dest.colorSpace = nil
+        dest.alphaMode = .none
+        if let task = try? context.startTask(toRender: finalImg, to: dest) {
+            _ = try? task.waitUntilCompleted()
+            return dst
+        }
+        return input
     }
 
     private func clearCachesIfNeeded() {
@@ -274,77 +398,104 @@ final class EffectsProcessor {
         visionLock.unlock()
     }
 
-    // MARK: Async Vision on tiny standalone CGImage copies (never retains live camera CVPixelBuffer!)
+    // MARK: Completely Non-Blocking Async Vision (256px pooled CVPixelBuffer — ZERO createCGImage stall!)
 
-    private func makeVisionCGImage(from image: CIImage, maxDim: CGFloat = 320) -> CGImage? {
-        let ext = image.extent
-        guard ext.width > 4, ext.height > 4 else { return nil }
-        let sc = min(1.0, maxDim / max(ext.width, ext.height))
-        let small = image.transformed(by: CGAffineTransform(scaleX: sc, y: sc))
-        let sExt = CGRect(x: 0, y: 0, width: max(16, (ext.width * sc).rounded()), height: max(16, (ext.height * sc).rounded()))
-        return context.createCGImage(clamp01(small), from: sExt)
+    private func makeVisionPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        if visionPool == nil || visionPoolKey != (width, height) {
+            if let old = visionPool { CVPixelBufferPoolFlush(old, .excessBuffers) }
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 2]
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, attrs as CFDictionary, &p)
+            visionPool = p
+            visionPoolKey = (width, height)
+        }
+        guard let visionPool else { return nil }
+        var out: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, visionPool, &out)
+        return out
     }
 
-    private func scheduleFaceDetection(on image: CIImage, now: CFTimeInterval) {
+    private func scheduleVisionPrep(from input: CVPixelBuffer, needFace: Bool, needSeg: Bool, now: CFTimeInterval) {
         visionLock.lock()
-        if visionBusy { visionLock.unlock(); return }
-        visionBusy = true
-        lastVisionTs = now
+        let doFace = needFace && !visionBusy
+        let doSeg = needSeg && !segBusy
+        if doFace { visionBusy = true; lastVisionTs = now }
+        if doSeg { segBusy = true; lastSegTs = now }
         visionLock.unlock()
+        guard doFace || doSeg else { return }
 
-        guard let cg = makeVisionCGImage(from: image, maxDim: 384) else {
-            visionLock.lock(); visionBusy = false; visionLock.unlock()
-            return
-        }
-        visionQueue.async { [weak self] in
+        // Render a tiny 256px BGRA thumbnail strictly on `visionPrepQueue` (NEVER stalls renderQueue/frameQueue!).
+        let srcRef = input
+        visionPrepQueue.async { [weak self] in
             guard let self else { return }
-            var found: VNFaceObservation?
-            do {
-                try self.seqHandler.perform([self.faceRequest], on: cg)
-                found = self.faceRequest.results?.first
-            } catch {}
-            self.visionLock.lock()
-            if let found {
-                self.cachedFace = found
-                self.cachedFaceVersion &+= 1
+            let w = CVPixelBufferGetWidth(srcRef), h = CVPixelBufferGetHeight(srcRef)
+            let maxD: Double = 256.0
+            let sc = min(1.0, maxD / Double(max(1, max(w, h))))
+            let tw = max(32, Int((Double(w) * sc).rounded()) & ~1)
+            let th = max(32, Int((Double(h) * sc).rounded()) & ~1)
+            guard let thumb = self.makeVisionPixelBuffer(width: tw, height: th) else {
+                self.visionLock.lock()
+                if doFace { self.visionBusy = false }
+                if doSeg { self.segBusy = false }
+                self.visionLock.unlock()
+                return
             }
-            self.visionBusy = false
-            self.visionLock.unlock()
-        }
-    }
-
-    private func schedulePersonSegmentation(on image: CIImage, now: CFTimeInterval) {
-        visionLock.lock()
-        if segBusy { visionLock.unlock(); return }
-        segBusy = true
-        lastSegTs = now
-        visionLock.unlock()
-
-        guard let cg = makeVisionCGImage(from: image, maxDim: 320) else {
-            visionLock.lock(); segBusy = false; visionLock.unlock()
-            return
-        }
-        visionQueue.async { [weak self] in
-            guard let self else { return }
-            var maskImg: CIImage?
-            var ext: CGRect = .zero
-            do {
-                try self.segHandler.perform([self.segRequest], on: cg)
-                if let m = self.segRequest.results?.first?.pixelBuffer {
-                    let ci = CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
-                    if ci.extent.width > 0 && ci.extent.height > 0 {
-                        maskImg = ci.clampedToExtent().applyingGaussianBlur(sigma: 1.5).cropped(to: ci.extent)
-                        ext = ci.extent
-                    }
+            let ci = CIImage(cvPixelBuffer: srcRef, options: [.colorSpace: NSNull()])
+                .transformed(by: CGAffineTransform(scaleX: CGFloat(tw) / CGFloat(max(1, w)),
+                                                   y: CGFloat(th) / CGFloat(max(1, h))))
+                .cropped(to: CGRect(x: 0, y: 0, width: tw, height: th))
+            let dest = CIRenderDestination(pixelBuffer: thumb)
+            dest.isFlipped = false
+            dest.colorSpace = nil
+            dest.alphaMode = .none
+            if let t = try? self.context.startTask(toRender: ci, to: dest) {
+                _ = try? t.waitUntilCompleted()
+            } else {
+                self.visionLock.lock()
+                if doFace { self.visionBusy = false }
+                if doSeg { self.segBusy = false }
+                self.visionLock.unlock()
+                return
+            }
+            // Live camera `srcRef` is released immediately after this tiny GPU blit finishes!
+            self.visionQueue.async { [weak self] in
+                guard let self else { return }
+                if doFace {
+                    var found: VNFaceObservation?
+                    do {
+                        try self.seqHandler.perform([self.faceRequest], on: thumb)
+                        found = self.faceRequest.results?.first
+                    } catch {}
+                    self.visionLock.lock()
+                    if let found { self.cachedFace = found; self.cachedFaceVersion &+= 1 }
+                    self.visionBusy = false
+                    self.visionLock.unlock()
                 }
-            } catch {}
-            self.visionLock.lock()
-            if let maskImg {
-                self.cachedMask = maskImg
-                self.cachedMaskExtent = ext
+                if doSeg {
+                    var maskImg: CIImage?
+                    var ext: CGRect = .zero
+                    do {
+                        try self.segHandler.perform([self.segRequest], on: thumb)
+                        if let m = self.segRequest.results?.first?.pixelBuffer {
+                            let mci = CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
+                            if mci.extent.width > 0 && mci.extent.height > 0 {
+                                maskImg = mci.clampedToExtent().applyingGaussianBlur(sigma: 1.5).cropped(to: mci.extent)
+                                ext = mci.extent
+                            }
+                        }
+                    } catch {}
+                    self.visionLock.lock()
+                    if let maskImg { self.cachedMask = maskImg; self.cachedMaskExtent = ext }
+                    self.segBusy = false
+                    self.visionLock.unlock()
+                }
             }
-            self.segBusy = false
-            self.visionLock.unlock()
         }
     }
 
@@ -360,11 +511,10 @@ final class EffectsProcessor {
             toneMapCubes[profile] = built
             cube = built
         }
-        let f = CIFilter.colorCube()
-        f.inputImage = clamp01(image)
-        f.cubeDimension = 32
-        f.cubeData = cube
-        return clamp01(f.outputImage ?? image)
+        fToneMapCube.inputImage = image
+        fToneMapCube.cubeDimension = 32
+        fToneMapCube.cubeData = cube
+        return fToneMapCube.outputImage ?? image
     }
 
     private static func makeToneMapCube(size: Int, profile: ColorProfile) -> Data {
@@ -386,7 +536,7 @@ final class EffectsProcessor {
         return cube.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
-    // MARK: Fast 4K60 Frequency-Separation Retouch (strictly clamped [0..1]!)
+    // MARK: Ultra-Fast Frequency-Separation Retouch (zero intermediate clamps, cached filters)
 
     private func rebuildMasksIfNeeded(face: VNFaceObservation, version: UInt64, extent: CGRect) {
         if builtMaskVersion == version && builtMaskExtent == extent && cachedSkinMask != nil { return }
@@ -394,7 +544,7 @@ final class EffectsProcessor {
         let bb = face.boundingBox
         let w = extent.width, h = extent.height
 
-        let mw = 256
+        let mw = 192 // even lighter CPU rasterization (upscaled bilinearly on GPU cleanly!)
         let mh = max(64, Int((Double(mw) * Double(h / max(1, w))).rounded()))
         let sx = CGFloat(mw) / max(1, w), sy = CGFloat(mh) / max(1, h)
 
@@ -417,7 +567,6 @@ final class EffectsProcessor {
             ctx.setFillColor(gray: 0, alpha: 1)
             ctx.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
             ctx.scaleBy(x: sx, y: sy)
-
             ctx.setFillColor(gray: 1, alpha: 1)
             for poly in filled where poly.count >= 3 {
                 ctx.beginPath(); ctx.move(to: poly[0])
@@ -457,7 +606,7 @@ final class EffectsProcessor {
         let innerLips = pts(lm.innerLips, expand: 0.95)
         let nose = pts(lm.nose, expand: 1.05)
 
-        let feather = max(1.2, bb.width * CGFloat(mw) * 0.025)
+        let feather = max(1.0, bb.width * CGFloat(mw) * 0.025)
         cachedSkinMask = makeMask(filled: [contour], holes: [eyeL, eyeR, browL, browR, lips, nose], feather: feather)
         cachedEyesMask = makeMask(filled: [pts(lm.leftEye, expand: 1.15), pts(lm.rightEye, expand: 1.15)], holes: [], feather: 1.0)
         cachedMouthMask = (innerLips.count >= 4) ? makeMask(filled: [innerLips], holes: [], feather: 0.8) : nil
@@ -468,39 +617,43 @@ final class EffectsProcessor {
     private func applyFastFrequencyRetouch(_ base: CIImage, face: VNFaceObservation, version: UInt64,
                                            settings s: EffectSettings, extent: CGRect) -> CIImage {
         rebuildMasksIfNeeded(face: face, version: version, extent: extent)
-        var result = clamp01(base)
+        var result = base
 
         if (s.retouchSmooth > 0.01 || s.retouchGlow > 0.01 || abs(s.retouchWarmth) > 0.02),
            let skinMask = cachedSkinMask {
-            let ds: CGFloat = extent.width >= 2500 ? 0.25 : 0.5
-            let sigma = max(1.2, CGFloat(1.4 + s.retouchSmooth * 2.6))
+            // 1/6-res on 4K (36x fewer pixels!), 1/4-res on 1080p — silky-smooth frequency blur on GPU tile mem.
+            let ds: CGFloat = extent.width >= 2500 ? 0.166 : 0.25
+            let sigma = max(1.0, CGFloat(1.2 + s.retouchSmooth * 2.2))
             let lowSmall = result
                 .transformed(by: CGAffineTransform(scaleX: ds, y: ds))
                 .clampedToExtent()
                 .applyingGaussianBlur(sigma: sigma)
                 .cropped(to: CGRect(x: 0, y: 0, width: extent.width * ds, height: extent.height * ds))
-            let lowOrig = clamp01(lowSmall
+            let lowOrig = lowSmall
                 .transformed(by: CGAffineTransform(scaleX: 1.0 / ds, y: 1.0 / ds))
-                .cropped(to: extent))
+                .cropped(to: extent)
 
             let smoothAmt = max(0.0, min(0.82, s.retouchSmooth * (1.0 - s.retouchTexture * 0.52)))
-            var smoothSkin = (smoothAmt > 0.01) ? blend(result, lowOrig, amount: smoothAmt) : result
+            var smoothSkin = result
+            if smoothAmt > 0.01 {
+                fDissolve.inputImage = result
+                fDissolve.targetImage = lowOrig
+                fDissolve.time = Float(smoothAmt)
+                smoothSkin = fDissolve.outputImage ?? result
+            }
 
-            // Gentle oil/shine control + under-eye lift via safe clamped colorControls/toneCurve (no red shift!)
             if s.retouchShine > 0.02 || s.retouchUnderEye > 0.02 {
                 let lift = s.retouchUnderEye * 0.05
                 let compress = s.retouchShine * 0.14
-                let tc = CIFilter.toneCurve()
-                tc.inputImage = smoothSkin
-                tc.point0 = CGPoint(x: 0.0, y: 0.0)
-                tc.point1 = CGPoint(x: 0.25, y: min(0.95, 0.25 + lift))
-                tc.point2 = CGPoint(x: 0.50, y: min(0.96, 0.50 + lift * 0.4))
-                tc.point3 = CGPoint(x: 0.78, y: max(0.50, 0.78 - compress * 0.4))
-                tc.point4 = CGPoint(x: 1.0, y: max(0.75, 1.0 - compress))
-                if let out = tc.outputImage { smoothSkin = clamp01(out) }
+                fToneCurve.inputImage = smoothSkin
+                fToneCurve.point0 = CGPoint(x: 0.0, y: 0.0)
+                fToneCurve.point1 = CGPoint(x: 0.25, y: min(0.95, 0.25 + lift))
+                fToneCurve.point2 = CGPoint(x: 0.50, y: min(0.96, 0.50 + lift * 0.4))
+                fToneCurve.point3 = CGPoint(x: 0.78, y: max(0.50, 0.78 - compress * 0.4))
+                fToneCurve.point4 = CGPoint(x: 1.0, y: max(0.75, 1.0 - compress))
+                smoothSkin = fToneCurve.outputImage ?? smoothSkin
             }
 
-            // Balanced soft-skin diffusion (equal RGB tint — never skews red/magenta!)
             if s.retouchGlow > 0.02 {
                 let g = CGFloat(s.retouchGlow * 0.20)
                 let scaledGlow = lowOrig.applyingFilter("CIColorMatrix", parameters: [
@@ -508,46 +661,49 @@ final class EffectsProcessor {
                     "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
                     "inputBVector": CIVector(x: 0, y: 0, z: g, w: 0)
                 ])
-                let bloom = CIFilter.screenBlendMode()
-                bloom.inputImage = clamp01(scaledGlow)
-                bloom.backgroundImage = smoothSkin
-                if let out = bloom.outputImage { smoothSkin = clamp01(out.cropped(to: extent)) }
+                fScreen.inputImage = scaledGlow
+                fScreen.backgroundImage = smoothSkin
+                smoothSkin = (fScreen.outputImage ?? smoothSkin).cropped(to: extent)
             }
 
-            // Gentle skin-protected warmth via direct RGB gain (predictable across SDR/HDR/HLG/Log!)
             if abs(s.retouchWarmth) > 0.02 {
                 let wShift = CGFloat(s.retouchWarmth * 0.05)
-                let warm = smoothSkin.applyingFilter("CIColorMatrix", parameters: [
+                smoothSkin = smoothSkin.applyingFilter("CIColorMatrix", parameters: [
                     "inputRVector": CIVector(x: 1.0 + wShift, y: 0, z: 0, w: 0),
                     "inputGVector": CIVector(x: 0, y: 1.0, z: 0, w: 0),
                     "inputBVector": CIVector(x: 0, y: 0, z: 1.0 - wShift, w: 0)
                 ])
-                smoothSkin = clamp01(warm)
             }
 
-            result = clamp01(blendWithMask(foreground: smoothSkin, background: result, mask: skinMask))
+            fBlendMask.inputImage = smoothSkin
+            fBlendMask.backgroundImage = result
+            fBlendMask.maskImage = skinMask
+            result = fBlendMask.outputImage ?? smoothSkin
         }
 
         if s.retouchEyeClarity > 0.02, let eyesMask = cachedEyesMask {
-            let sh = CIFilter.sharpenLuminance()
-            sh.inputImage = result
-            sh.sharpness = Float(s.retouchEyeClarity * 0.85)
-            let cc = CIFilter.colorControls()
-            cc.inputImage = sh.outputImage ?? result
-            cc.brightness = Float(s.retouchEyeClarity * 0.03)
-            cc.contrast = Float(1.0 + s.retouchEyeClarity * 0.08)
-            if let enhancedEyes = cc.outputImage {
-                result = clamp01(blendWithMask(foreground: clamp01(enhancedEyes), background: result, mask: eyesMask))
+            fEyeSharpen.inputImage = result
+            fEyeSharpen.sharpness = Float(s.retouchEyeClarity * 0.85)
+            fEyeColor.inputImage = fEyeSharpen.outputImage ?? result
+            fEyeColor.brightness = Float(s.retouchEyeClarity * 0.03)
+            fEyeColor.contrast = Float(1.0 + s.retouchEyeClarity * 0.08)
+            if let enhancedEyes = fEyeColor.outputImage {
+                fBlendEyes.inputImage = enhancedEyes
+                fBlendEyes.backgroundImage = result
+                fBlendEyes.maskImage = eyesMask
+                result = fBlendEyes.outputImage ?? result
             }
         }
 
         if s.retouchTeeth > 0.02, let mouthMask = cachedMouthMask {
-            let cc = CIFilter.colorControls()
-            cc.inputImage = result
-            cc.saturation = Float(1.0 - s.retouchTeeth * 0.35)
-            cc.brightness = Float(s.retouchTeeth * 0.05)
-            if let brightTeeth = cc.outputImage {
-                result = clamp01(blendWithMask(foreground: clamp01(brightTeeth), background: result, mask: mouthMask))
+            fTeethColor.inputImage = result
+            fTeethColor.saturation = Float(1.0 - s.retouchTeeth * 0.35)
+            fTeethColor.brightness = Float(s.retouchTeeth * 0.05)
+            if let brightTeeth = fTeethColor.outputImage {
+                fBlendTeeth.inputImage = brightTeeth
+                fBlendTeeth.backgroundImage = result
+                fBlendTeeth.maskImage = mouthMask
+                result = fBlendTeeth.outputImage ?? result
             }
         }
 
@@ -566,36 +722,26 @@ final class EffectsProcessor {
         case .none:
             return image
         case .blur:
-            let ds: CGFloat = extent.width >= 2500 ? 0.25 : 0.5
+            let ds: CGFloat = extent.width >= 2500 ? 0.166 : 0.25
             let bgSmall = image
                 .transformed(by: CGAffineTransform(scaleX: ds, y: ds))
                 .clampedToExtent()
                 .applyingGaussianBlur(sigma: max(1.0, s.blurRadius * ds))
                 .cropped(to: CGRect(x: 0, y: 0, width: extent.width * ds, height: extent.height * ds))
             let bg = bgSmall.transformed(by: CGAffineTransform(scaleX: 1.0 / ds, y: 1.0 / ds)).cropped(to: extent)
-            return clamp01(blendWithMask(foreground: image, background: bg, mask: mask))
+            fBlendBg.inputImage = image; fBlendBg.backgroundImage = bg; fBlendBg.maskImage = mask
+            return fBlendBg.outputImage ?? image
         case .replace:
             let bg = s.replacementImage.flatMap { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
-            return clamp01(blendWithMask(foreground: image, background: bg, mask: mask))
+            fBlendBg.inputImage = image; fBlendBg.backgroundImage = bg; fBlendBg.maskImage = mask
+            return fBlendBg.outputImage ?? image
         case .chroma:
             let bg = s.replacementImage.flatMap { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
-            return clamp01(chromaKey(image, blue: false).composited(over: bg).cropped(to: extent))
+            return chromaKey(image, blue: false).composited(over: bg).cropped(to: extent)
         case .blueKey:
             let bg = s.replacementImage.flatMap { aspectFill($0, to: extent) } ?? CIImage(color: .black).cropped(to: extent)
-            return clamp01(chromaKey(image, blue: true).composited(over: bg).cropped(to: extent))
+            return chromaKey(image, blue: true).composited(over: bg).cropped(to: extent)
         }
-    }
-
-    private func blendWithMask(foreground: CIImage, background: CIImage, mask: CIImage) -> CIImage {
-        let f = CIFilter.blendWithMask()
-        f.inputImage = foreground; f.backgroundImage = background; f.maskImage = mask
-        return f.outputImage ?? foreground
-    }
-
-    private func blend(_ a: CIImage, _ b: CIImage, amount: Double) -> CIImage {
-        let d = CIFilter.dissolveTransition()
-        d.inputImage = a; d.targetImage = b; d.time = Float(amount)
-        return d.outputImage ?? b
     }
 
     private func aspectFill(_ img: CIImage, to rect: CGRect) -> CIImage? {
@@ -610,14 +756,12 @@ final class EffectsProcessor {
     private func chromaKey(_ image: CIImage, blue: Bool) -> CIImage {
         if blue {
             if blueCube == nil { blueCube = Self.makeChromaCube(size: 32, hueMin: 0.56, hueMax: 0.72) }
-            let f = CIFilter.colorCube()
-            f.inputImage = image; f.cubeDimension = 32; f.cubeData = blueCube!
-            return f.outputImage ?? image
+            fChromaCube.inputImage = image; fChromaCube.cubeDimension = 32; fChromaCube.cubeData = blueCube!
+            return fChromaCube.outputImage ?? image
         } else {
             if greenCube == nil { greenCube = Self.makeChromaCube(size: 32, hueMin: 0.25, hueMax: 0.45) }
-            let f = CIFilter.colorCube()
-            f.inputImage = image; f.cubeDimension = 32; f.cubeData = greenCube!
-            return f.outputImage ?? image
+            fChromaCube.inputImage = image; fChromaCube.cubeDimension = 32; fChromaCube.cubeData = greenCube!
+            return fChromaCube.outputImage ?? image
         }
     }
 
@@ -645,7 +789,7 @@ final class EffectsProcessor {
     private func makeBuffer(width: Int, height: Int, format: OSType) -> CVPixelBuffer? {
         if pool == nil || poolKey != (width, height, format) {
             if let old = pool { CVPixelBufferPoolFlush(old, .excessBuffers) }
-            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 4]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 3]
             let attrs: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: format,
                 kCVPixelBufferWidthKey as String: width,

@@ -269,6 +269,30 @@ static void TestCubeLut() {
     DeleteFileA(path.c_str());
 }
 
+static void TestPcOffloadEffects() {
+    PcEffectsProcessor fx;
+    PcEffectsSettings s;
+    s.enabled = true; s.cinematic = true; s.aperture = 1.8f; s.retouch = true; s.retouchSmooth = 0.6f; s.retouchGlow = 0.25f; s.retouchWarmth = 0.2f;
+    CHECK(s.NeedsRun(), "PC Offload effects report active when enabled");
+    std::vector<uint32_t> frame(640 * 360, 0xFF3344AAu);
+    // Warm skin-colored oval center + sharp corner checkerboard to verify blur & opaque alpha
+    for (int y = 0; y < 360; ++y) {
+        for (int x = 0; x < 640; ++x) {
+            if (x < 160 && y < 120) frame[(size_t)y * 640 + x] = ((x + y) & 1) ? 0xFFFFFFFFu : 0xFF000000u;
+            int dx = x - 320, dy = y - 160;
+            if (dx * dx + dy * dy < 60 * 60) frame[(size_t)y * 640 + x] = 0xFFCC9977u;
+        }
+    }
+    fx.Apply(frame, 640, 360, s);
+    bool opaque = true;
+    for (uint32_t p : frame) if ((p >> 24) != 0xFF) { opaque = false; break; }
+    CHECK(opaque, "PC Offload bokeh + retouch preserves 0xFF opaque alpha");
+    // Background checkerboard pixel should be blurred away from pure 0 or 255!
+    uint32_t bgPx = frame[10 * 640 + 10];
+    uint32_t bgR = (bgPx >> 16) & 255;
+    CHECK(bgR > 15 && bgR < 240, "PC Offload blurs background cleanly");
+}
+
 int main() {
     TestPreviewAlphaAndAspects();
     TestColorMatricesAndToneMap();
@@ -278,6 +302,7 @@ int main() {
     TestDiagnosticsStates();
     TestScopesAndNv12Scale();
     TestCubeLut();
+    TestPcOffloadEffects();
     printf("CloudeCam Windows tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

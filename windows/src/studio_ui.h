@@ -270,6 +270,24 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         DrawSectionHeading("iPhone Camera", u.fonts);
         ImGui::BeginDisabled(!linked);
 
+        bool pcOff = js::Bool(stJson, "pcOffload", false);
+        if (ImGui::Checkbox("Process Everything on PC (Stable FPS)", &pcOff)) {
+            sendSet("pcOffload", pcOff ? "true" : "false");
+            if (u.scene) u.scene->pcEffects.enabled = pcOff;
+        }
+        ui::InfoTip("Process Everything on PC",
+                    "Phone drops ALL GPU effects & Apple Cinematic lookahead for locked 30/60/120 fps, minimal heat & lowest delay. PC runs simulated portrait Cinematic bokeh (f/1.4-f/16), skin retouch, BG blur, Rec.709 & grading!",
+                    "PC bokeh uses real-time tracking portrait/skin simulation (not Apple's LiDAR/TrueDepth depth map). Slightly higher PC CPU usage.", nullptr, uiScale);
+
+        if (pcOff || (u.scene && u.scene->pcEffects.enabled)) {
+            ImGui::TextColored(ImVec4(0.36f, 0.86f, 0.56f, 1.0f),
+                               "PC Offload active — phone GPU at 0%% effects load.");
+        }
+        float renMs = js::Float(stJson, "renderMs", 0.0f);
+        if (linked && !pcOff && renMs > 0.05f) {
+            ImGui::TextDisabled("iPhone GPU effect time: %.1f ms/frame", renMs);
+        }
+
         bool lowLat = js::Bool(stJson, "lowestLatency");
         if (ImGui::Checkbox("Lowest Latency Mode", &lowLat)) sendSet("lowestLatency", lowLat ? "true" : "false");
         ui::InfoTip("Lowest Latency Mode",
@@ -625,46 +643,74 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
 
     // ===================== 3. EFFECTS (RETOUCH & BACKGROUND) =====================
     else if (u.activeTab == 2) {
-        bool blocked = js::Bool(stJson, "lowestLatency") || js::Bool(stJson, "rawPass");
-        if (blocked) {
-            ImGui::TextColored(ImVec4(0.96f, 0.72f, 0.22f, 1.0f),
-                               js::Bool(stJson, "lowestLatency")
-                                   ? "Bypassed while Lowest Latency Mode is ON."
-                                   : "Bypassed while Raw Passthrough is ON (grade elsewhere).");
-        }
-        DrawSectionHeading("Pro Face Retouch", u.fonts);
-        ImGui::BeginDisabled(!linked || blocked);
-        bool rt = js::Bool(stJson, "retouch");
-        if (ImGui::Checkbox("Frequency-Separation Retouch", &rt)) sendSet("retouch", rt ? "true" : "false");
-        ui::InfoTip("Frequency-Separation Retouch",
-                    "Safe color-space-matched smoothing on SDR, Standard HDR, HLG BT.2020 & Apple Log without red shifts.",
-                    "Uses extra iPhone GPU; bypassed in Lowest Latency or Raw Passthrough.", nullptr, uiScale);
-        if (rt) {
-            float rs = js::Float(stJson, "retouchSmooth", 0.45f), tx = js::Float(stJson, "retouchTexture", 0.65f);
-            float sh = js::Float(stJson, "retouchShine", 0.35f), ue = js::Float(stJson, "retouchUnderEye", 0.25f);
-            float ec = js::Float(stJson, "retouchEye", 0.35f), tt = js::Float(stJson, "retouchTeeth", 0.25f);
-            float gl = js::Float(stJson, "retouchGlow", 0.0f), wm = js::Float(stJson, "retouchWarmth", 0.0f);
-            if (CleanSliderFloat("Skin Smooth", &rs, 0, 1, "%.2f", uiScale)) sendSet("retouchSmooth", std::to_string(rs));
-            if (CleanSliderFloat("Pore Texture", &tx, 0, 1, "%.2f", uiScale)) sendSet("retouchTexture", std::to_string(tx));
-            if (CleanSliderFloat("Shine Control", &sh, 0, 1, "%.2f", uiScale)) sendSet("retouchShine", std::to_string(sh));
-            if (CleanSliderFloat("Under-Eye Lift", &ue, 0, 1, "%.2f", uiScale)) sendSet("retouchUnderEye", std::to_string(ue));
-            if (CleanSliderFloat("Eye Clarity", &ec, 0, 1, "%.2f", uiScale)) sendSet("retouchEye", std::to_string(ec));
-            if (CleanSliderFloat("Teeth Brighten", &tt, 0, 1, "%.2f", uiScale)) sendSet("retouchTeeth", std::to_string(tt));
-            if (CleanSliderFloat("Soft-Skin Glow", &gl, 0, 1, "%.2f", uiScale)) sendSet("retouchGlow", std::to_string(gl));
-            if (CleanSliderFloat("Skin Warmth", &wm, -1, 1, "%+.2f", uiScale)) sendSet("retouchWarmth", std::to_string(wm));
-            ImGui::TextDisabled("Async Vision copy + 1/4-res blur tuned for smooth 4K60.");
-        }
+        bool pcOffHere = (u.scene && u.scene->pcEffects.enabled) || js::Bool(stJson, "pcOffload", false);
+        bool blocked = !pcOffHere && (js::Bool(stJson, "lowestLatency") || js::Bool(stJson, "rawPass"));
+        if (pcOffHere && u.scene) {
+            u.scene->pcEffects.enabled = true;
+            ImGui::TextColored(ImVec4(0.36f, 0.86f, 0.56f, 1.0f),
+                               "PC Offload ON: Bokeh, Retouch & Blur run on your PC (0%% phone GPU load!).");
+            DrawSectionHeading("PC Cinematic Bokeh (Offload)", u.fonts);
+            ImGui::Checkbox("PC Simulated Cinematic Bokeh", &u.scene->pcEffects.cinematic);
+            if (u.scene->pcEffects.cinematic) {
+                CleanSliderFloat("PC Aperture", &u.scene->pcEffects.aperture, 1.4f, 16.0f, "f/%.1f", uiScale);
+            }
+            ui::InfoTip("PC Simulated Cinematic Bokeh",
+                        "Real-time tracking portrait ellipsoid + skin/edge mask bokeh running multi-threaded on your PC.",
+                        "Simulated software bokeh (not hardware TrueDepth/LiDAR depth map).", nullptr, uiScale);
+            DrawSectionHeading("PC Face Retouch & Background", u.fonts);
+            ImGui::Checkbox("PC Skin Retouch", &u.scene->pcEffects.retouch);
+            if (u.scene->pcEffects.retouch) {
+                CleanSliderFloat("Skin Smooth", &u.scene->pcEffects.retouchSmooth, 0, 1, "%.2f", uiScale);
+                CleanSliderFloat("Pore Texture", &u.scene->pcEffects.retouchTexture, 0, 1, "%.2f", uiScale);
+                CleanSliderFloat("Shine Control", &u.scene->pcEffects.retouchShine, 0, 1, "%.2f", uiScale);
+                CleanSliderFloat("Soft-Skin Glow", &u.scene->pcEffects.retouchGlow, 0, 1, "%.2f", uiScale);
+                CleanSliderFloat("Skin Warmth", &u.scene->pcEffects.retouchWarmth, -1, 1, "%+.2f", uiScale);
+            }
+            ImGui::Checkbox("PC Background Blur", &u.scene->pcEffects.bgBlur);
+            if (u.scene->pcEffects.bgBlur) {
+                CleanSliderFloat("PC Blur Radius", &u.scene->pcEffects.blurRadius, 4, 50, "%.0f", uiScale);
+            }
+        } else {
+            if (blocked) {
+                ImGui::TextColored(ImVec4(0.96f, 0.72f, 0.22f, 1.0f),
+                                   js::Bool(stJson, "lowestLatency")
+                                       ? "Bypassed while Lowest Latency Mode is ON."
+                                       : "Bypassed while Raw Passthrough is ON (grade elsewhere).");
+            }
+            DrawSectionHeading("Pro Face Retouch", u.fonts);
+            ImGui::BeginDisabled(!linked || blocked);
+            bool rt = js::Bool(stJson, "retouch");
+            if (ImGui::Checkbox("Frequency-Separation Retouch", &rt)) sendSet("retouch", rt ? "true" : "false");
+            ui::InfoTip("Frequency-Separation Retouch",
+                        "Zero-stall async Metal pipeline on SDR, Standard HDR, HLG BT.2020 & Apple Log without red shifts.",
+                        "Uses extra iPhone GPU; toggle 'Process Everything on PC' in Camera to offload.", nullptr, uiScale);
+            if (rt) {
+                float rs = js::Float(stJson, "retouchSmooth", 0.45f), tx = js::Float(stJson, "retouchTexture", 0.65f);
+                float sh = js::Float(stJson, "retouchShine", 0.35f), ue = js::Float(stJson, "retouchUnderEye", 0.25f);
+                float ec = js::Float(stJson, "retouchEye", 0.35f), tt = js::Float(stJson, "retouchTeeth", 0.25f);
+                float gl = js::Float(stJson, "retouchGlow", 0.0f), wm = js::Float(stJson, "retouchWarmth", 0.0f);
+                if (CleanSliderFloat("Skin Smooth", &rs, 0, 1, "%.2f", uiScale)) sendSet("retouchSmooth", std::to_string(rs));
+                if (CleanSliderFloat("Pore Texture", &tx, 0, 1, "%.2f", uiScale)) sendSet("retouchTexture", std::to_string(tx));
+                if (CleanSliderFloat("Shine Control", &sh, 0, 1, "%.2f", uiScale)) sendSet("retouchShine", std::to_string(sh));
+                if (CleanSliderFloat("Under-Eye Lift", &ue, 0, 1, "%.2f", uiScale)) sendSet("retouchUnderEye", std::to_string(ue));
+                if (CleanSliderFloat("Eye Clarity", &ec, 0, 1, "%.2f", uiScale)) sendSet("retouchEye", std::to_string(ec));
+                if (CleanSliderFloat("Teeth Brighten", &tt, 0, 1, "%.2f", uiScale)) sendSet("retouchTeeth", std::to_string(tt));
+                if (CleanSliderFloat("Soft-Skin Glow", &gl, 0, 1, "%.2f", uiScale)) sendSet("retouchGlow", std::to_string(gl));
+                if (CleanSliderFloat("Skin Warmth", &wm, -1, 1, "%+.2f", uiScale)) sendSet("retouchWarmth", std::to_string(wm));
+                ImGui::TextDisabled("Async mailbox + cached Metal filters (zero createCGImage stalls).");
+            }
 
-        DrawSectionHeading("Background Replacement & Blur", u.fonts);
-        static const char* bgs[] = {"Off", "Blur", "Replace", "Green key", "Blue key"};
-        std::string curBg = js::Raw(stJson, "bg");
-        int bgIdx = 0; for (int i = 0; i < 5; ++i) if (curBg == bgs[i]) bgIdx = i;
-        if (ImGui::Combo("Background", &bgIdx, bgs, 5)) sendSet("bg", std::string("\"") + bgs[bgIdx] + "\"");
-        if (bgIdx == 1) {
-            float bl = js::Float(stJson, "blur", 18);
-            if (ImGui::SliderFloat("Blur radius", &bl, 4, 50)) sendSet("blur", std::to_string(bl));
+            DrawSectionHeading("Background Replacement & Blur", u.fonts);
+            static const char* bgs[] = {"Off", "Blur", "Replace", "Green key", "Blue key"};
+            std::string curBg = js::Raw(stJson, "bg");
+            int bgIdx = 0; for (int i = 0; i < 5; ++i) if (curBg == bgs[i]) bgIdx = i;
+            if (ImGui::Combo("Background", &bgIdx, bgs, 5)) sendSet("bg", std::string("\"") + bgs[bgIdx] + "\"");
+            if (bgIdx == 1) {
+                float bl = js::Float(stJson, "blur", 18);
+                if (ImGui::SliderFloat("Blur radius", &bl, 4, 50)) sendSet("blur", std::to_string(bl));
+            }
+            ImGui::EndDisabled();
         }
-        ImGui::EndDisabled();
     }
 
     // ===================== 4. AUDIO & MIC =====================

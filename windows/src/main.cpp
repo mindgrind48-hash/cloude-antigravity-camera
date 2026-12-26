@@ -338,8 +338,31 @@ void RunSession(SOCKET s, const std::wstring& via) {
                       (dec.Accelerated() ? L" (GPU)" : L" (CPU)") + L" via " + via);
             SendToPhone("{\"cmd\":\"keyframe\"}");
         } else if (h.type == PT_STATE) {
-            std::lock_guard<std::mutex> lk(g_mutex);
-            g_stateJson.assign((char*)payload.data(), payload.size());
+            static bool s_prevPhoneOffload = false;
+            std::string sj((char*)payload.data(), payload.size());
+            bool phoneOff = js::Bool(sj, "pcOffload", false);
+            {
+                std::lock_guard<std::mutex> lk(g_mutex);
+                g_stateJson = sj;
+            }
+            std::lock_guard<std::mutex> slk(g_sceneMu);
+            if (phoneOff && !s_prevPhoneOffload) {
+                // Seamlessly mirror phone's desired effects onto PC when PC Offload transitions ON!
+                g_scene.pcEffects.enabled = true;
+                g_scene.pcEffects.cinematic = js::Bool(sj, "cinematic", false);
+                g_scene.pcEffects.aperture = js::Float(sj, "aperture", 2.0f);
+                g_scene.pcEffects.retouch = js::Bool(sj, "retouch", false);
+                g_scene.pcEffects.retouchSmooth = js::Float(sj, "retouchSmooth", 0.45f);
+                g_scene.pcEffects.retouchTexture = js::Float(sj, "retouchTexture", 0.65f);
+                g_scene.pcEffects.retouchShine = js::Float(sj, "retouchShine", 0.35f);
+                g_scene.pcEffects.retouchGlow = js::Float(sj, "retouchGlow", 0.0f);
+                g_scene.pcEffects.retouchWarmth = js::Float(sj, "retouchWarmth", 0.0f);
+                g_scene.pcEffects.bgBlur = (js::Raw(sj, "bg") == "Blur");
+                g_scene.pcEffects.blurRadius = js::Float(sj, "blur", 18.0f);
+            } else if (!phoneOff && s_prevPhoneOffload) {
+                g_scene.pcEffects.enabled = false;
+            }
+            s_prevPhoneOffload = phoneOff;
         } else if (h.type == PT_AUDIO && payload.size() > sizeof(AudioPacketHeader)) {
             AudioPacketHeader ah; memcpy(&ah, payload.data(), sizeof(ah));
             size_t pcmBytes = payload.size() - sizeof(ah);

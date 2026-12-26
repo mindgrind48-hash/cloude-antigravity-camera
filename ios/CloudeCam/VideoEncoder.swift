@@ -23,7 +23,7 @@ final class VideoEncoder {
     private var sessionGen: UInt64 = 0
     private var inflight = 0
     private var lastInflightProgressTs: TimeInterval = 0
-    private let maxInflight = 3 // Prevents Jetsam OOM crashes when 4K60 backs up!
+    private let maxInflight = 2 // Prevents Jetsam OOM crashes when 4K60 backs up!
 
     @discardableResult
     func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int,
@@ -42,9 +42,7 @@ final class VideoEncoder {
         var s: VTCompressionSession?
         let pixelRate = Double(width) * Double(height) * Double(fps)
         var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true]
-        if lowestLatency || pixelRate <= 1920.0 * 1080.0 * 120.0 * 1.01 {
-            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true
-        }
+        spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width), height: Int32(height),
@@ -172,8 +170,8 @@ final class VideoEncoder {
         let force = wantKeyFrame
         let isHEVC = (codec == .hevc)
         let needNotifyMismatch = (s != nil && !dimMatch && !mismatchReported)
-        // Self-heal inflight counter if VideoToolbox ever drops a completion callback (>250ms stall)
-        if inflight >= maxInflight && (now - lastInflightProgressTs) > 0.25 {
+        // Self-heal inflight counter if VideoToolbox ever drops a completion callback (>200ms stall)
+        if inflight >= maxInflight && (now - lastInflightProgressTs) > 0.20 {
             inflight = 0
         }
         let canAccept = (s != nil && dimMatch && (inflight < maxInflight || force))

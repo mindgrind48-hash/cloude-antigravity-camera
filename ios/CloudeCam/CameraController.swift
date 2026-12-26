@@ -31,8 +31,22 @@ enum Lens: String, CaseIterable, Identifiable {
         let found = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position).devices
         let ordered = types.compactMap { t in found.first { $0.deviceType == t } }
         if cinematic {
-            // Prefer the Cinematic-capable device with the largest native Cinematic format (do NOT prioritize dynamicAspectRatios).
+            // Per Apple WWDC25 / iOS 26+ docs: iPhone 17 Pro Max's square-sensor Center Stage front camera
+            // is .builtInUltraWideCamera (95 deg FoV) with supportedDynamicAspectRatios. Prefer a
+            // Cinematic-capable device that ALSO supports dynamic aspect ratios first!
             let cinDevices = ordered.filter { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }
+            if self == .front,
+               let sqCin = cinDevices.first(where: { d in
+                   d.deviceType == .builtInUltraWideCamera &&
+                   d.formats.contains { $0.isCinematicVideoCaptureSupported && !$0.supportedDynamicAspectRatios.isEmpty }
+               }) {
+                return sqCin
+            }
+            if let anyCinDyn = cinDevices.first(where: { d in
+                d.formats.contains { $0.isCinematicVideoCaptureSupported && !$0.supportedDynamicAspectRatios.isEmpty }
+            }) {
+                return anyCinDyn
+            }
             return cinDevices.max { a, b in
                 let maxA = a.formats.filter(\.isCinematicVideoCaptureSupported).map {
                     let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription); return Int(d.width) * Int(d.height)
@@ -325,8 +339,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 finish(Result(ok: false, cinematicActive: false, diag: "Camera device unavailable for \(lens.rawValue)")); return
             }
 
-            // Do NOT let dynamicAspectRatio interfere with Cinematic capture!
-            let targetRatio: AVCaptureDevice.AspectRatio? = cinematic ? nil : Self.ratio(for: self.cropIndex)
+            // Pass targetRatio for BOTH standard and Cinematic formats so iPhone 17's square front sensor
+            // prefers a Cinematic format that natively exposes supportedDynamicAspectRatios!
+            let targetRatio: AVCaptureDevice.AspectRatio? = Self.ratio(for: self.cropIndex)
             let caps = self.colorCapabilities(lens: lens, mode: mode, fps: fps, cinematic: cinematic, lowestLatency: lowestLatency)
             let resolved = CaptureCapabilityRules.selectEffectiveProfile(wanted: requestedProfile, available: caps.profiles)
             let targetProfile = resolved.effective
@@ -854,15 +869,18 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         guard !cands.isEmpty else { return nil }
 
-        if !cinematic, let ratio {
+        if let ratio {
             let withRatio = cands.filter { $0.supportedDynamicAspectRatios.contains(ratio) }
-            if !withRatio.isEmpty { cands = withRatio }
-            else {
+            if !withRatio.isEmpty {
+                cands = withRatio
+            } else {
                 let anyDyn = cands.filter { !$0.supportedDynamicAspectRatios.isEmpty }
                 if !anyDyn.isEmpty { cands = anyDyn }
             }
-            let smart = cands.filter { $0.isSmartFramingSupported }
-            if !smart.isEmpty { cands = smart }
+            if !cinematic {
+                let smart = cands.filter { $0.isSmartFramingSupported }
+                if !smart.isEmpty { cands = smart }
+            }
         }
 
         if preferVideoHDR {
@@ -977,7 +995,6 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.supportedDynamicAspectRatios.contains(want) && (!self.cinematicOn || $0.isCinematicVideoCaptureSupported)
             }
             if allowReconfigure
-                && !self.cinematicOn
                 && !dev.activeFormat.supportedDynamicAspectRatios.contains(want)
                 && otherFmtHasRatio {
                 DispatchQueue.main.async { self.onNeedReconfigure?() }
@@ -994,35 +1011,23 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let supported = f.supportedDynamicAspectRatios
         let epoch = cropEpoch
         let targetAsp = Self.cropAspects[idx]
-
-        // CRITICAL: Never call setDynamicAspectRatio while Cinematic capture is active —
-        // Apple's Cinematic pipeline rejects or distorts dynamic crop. Always use clean
-        // post-rotation software center-crop (16:9 Wide is zero-cost on 16:9 Back 4K!).
-        if cinematicOn || !supported.contains(Self.ratio(for: idx)) {
-            hardwareCropActive = false
-            let fallbackAspect: Double? = (idx == 2) ? 1.0 : targetAsp
-            // When Back camera 16:9 Wide matches native 16:9 buffer, computeCropRect returns nil (no-op!).
-            DispatchQueue.main.async { self.onSoftwareCrop?(fallbackAspect) }
-            if cinematicOn {
-                runtimeNote = (idx == 0) ? "" : "Cinematic \(Self.cropNames[idx]): center-crop active"
-            } else if idx == 0 {
-                runtimeNote = ""
-            } else if currentLens == .front {
-                let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-                let supStr = supported.isEmpty ? "none" : supported.map(Self.ratioLabel).joined(separator: ",")
-                runtimeNote = "\(dev.localizedName) [\(Self.shortType(dev.deviceType))] fmt \(d.width)x\(d.height) ratios=[\(supStr)] — center-crop"
-            } else {
-                runtimeNote = "Rear lens \(Self.cropNames[idx]): center-crop active"
-            }
-            return !cinematicOn
-        }
-
-        // Request ratio (may auto-flip to paired ratio if Apple delivers sensor-axis orientation!).
         let want = allowFlip ? Self.ratio(for: idx) : Self.swappedRatios[idx]
+
+        // Per Apple AVFoundation docs: use setDynamicAspectRatio(_:completionHandler:) whenever the
+        // ACTIVE format (including Cinematic on iPhone 17's square front sensor!) lists `want` in
+        // `supportedDynamicAspectRatios`. Fall back to clean post-rotation center-crop ONLY if
+        // unsupported or if the hardware rejects / ignores the ratio.
         guard supported.contains(want) else {
             hardwareCropActive = false
-            DispatchQueue.main.async { self.onSoftwareCrop?(targetAsp) }
-            runtimeNote = "\(Self.cropNames[idx]): center-crop active"
+            let fallbackAspect: Double? = (idx == 2) ? 1.0 : targetAsp
+            DispatchQueue.main.async { self.onSoftwareCrop?(fallbackAspect) }
+            if idx == 0 && !cinematicOn {
+                runtimeNote = ""
+            } else {
+                let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                let supStr = supported.isEmpty ? "none" : supported.map(Self.ratioLabel).joined(separator: ",")
+                runtimeNote = "\(cinematicOn ? "Cinematic" : currentLens.rawValue) \(Self.cropNames[idx]): center-crop [\(Self.shortType(dev.deviceType)) \(d.width)x\(d.height) ratios=\(supStr)]"
+            }
             return false
         }
 
@@ -1030,6 +1035,14 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         DispatchQueue.main.async { self.onSoftwareCrop?(nil) }
 
         if dev.dynamicAspectRatio == want && allowFlip {
+            let dd = dev.dynamicDimensions
+            if dd.width >= 4 && dd.height >= 4 {
+                let da = Double(dd.width) / Double(dd.height)
+                if abs(da - targetAsp) >= 0.08 && abs(da - (1.0 / targetAsp)) < 0.08 && idx != 2
+                    && supported.contains(Self.swappedRatios[idx]) {
+                    return applyCrop(dev, allowFlip: false)
+                }
+            }
             updateCropDiag(dev, epoch: epoch, prefix: "HW crop \(Self.cropNames[idx])")
             return true
         }
@@ -1046,19 +1059,30 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     if let err {
                         self.hardwareCropActive = false
                         DispatchQueue.main.async { self.onSoftwareCrop?(targetAsp) }
-                        self.runtimeNote = "HW crop \(Self.cropNames[idx]) failed (\(err.localizedDescription)); center-crop"
+                        self.runtimeNote = "HW crop \(Self.cropNames[idx]) rejected (\(err.localizedDescription)); center-crop"
                         return
                     }
-                    self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    // Verify via Apple's dynamicDimensions right away + real delivered frame shortly after!
+                    if let d = self.device {
+                        let dd = d.dynamicDimensions
+                        if dd.width >= 4 && dd.height >= 4 {
+                            let da = Double(dd.width) / Double(dd.height)
+                            let matchDirect = abs(da - targetAsp) < 0.08
+                            let matchInverted = abs(da - (1.0 / targetAsp)) < 0.08
+                            if !matchDirect && matchInverted && allowFlip && idx != 2 && d.activeFormat.supportedDynamicAspectRatios.contains(Self.swappedRatios[idx]) {
+                                _ = self.applyCrop(d, allowFlip: false)
+                                return
+                            }
+                        }
+                    }
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         guard let self, self.cropEpoch == epoch, let d = self.device else { return }
-                        // STRICT orientation check (fixes reversed Tall <-> Wide bug caused by old matchRotated!).
                         self.stateLock.lock(); let bw = self._lastBufW, bh = self._lastBufH; self.stateLock.unlock()
                         if bw >= 4 && bh >= 4 {
                             let curAspect = Double(bw) / Double(bh)
                             let matchDirect = abs(curAspect - targetAsp) < 0.08
                             let matchInverted = abs(curAspect - (1.0 / targetAsp)) < 0.08
                             if !matchDirect && matchInverted && allowFlip && idx != 2 && d.activeFormat.supportedDynamicAspectRatios.contains(Self.swappedRatios[idx]) {
-                                // Apple's square sensor used native axis -> auto-flip once so Wide=Wide and Tall=Tall!
                                 _ = self.applyCrop(d, allowFlip: false)
                                 return
                             }
@@ -1069,7 +1093,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                                 return
                             }
                         }
-                        self.updateCropDiag(d, epoch: epoch, prefix: "HW crop \(Self.cropNames[self.cropIndex])")
+                        self.updateCropDiag(d, epoch: epoch, prefix: "\(self.cinematicOn ? "Cin+HW" : "HW") crop \(Self.cropNames[self.cropIndex])")
                     }
                 }
             }

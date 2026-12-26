@@ -230,6 +230,9 @@ struct ContentView: View {
 
     private var cameraTab: some View {
         VStack(alignment: .leading, spacing: 8) {
+            infoToggle("Process Everything on PC (Stable FPS)", $e.pcOffload,
+                       "Phone sends a pure zero-GPU hardware-encoded stream (locked 30/60/120 fps, minimal heat & ultra-low delay). Windows PC simulates Cinematic bokeh, skin retouch, background blur, Rec.709 & grading!",
+                       "Disables Apple's native depth-map Cinematic engine on iPhone while ON (uses PC software portrait bokeh instead). Requires Windows PC app.")
             infoToggle("Lowest Latency Mode", $e.lowestLatency,
                        "Lowest possible glass-to-glass delay (8-bit sRGB, stab off, zero effects, zero frame delay).",
                        "Disables 10-bit Log/HDR, face retouch, background blur, and stabilization.")
