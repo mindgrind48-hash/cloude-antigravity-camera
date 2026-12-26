@@ -221,18 +221,16 @@ final class CameraManager: NSObject, ObservableObject {
                 if !livePhotoAvailable { self.livePhotoEnabled = false }
                 self.manualExposureSupported = manualExposureAvailable
                 self.manualFocusSupported = manualFocusAvailable
+                self.manualExposureEnabled = false
+                self.manualFocusEnabled = false
                 if manualExposureAvailable {
                     self.manualISORange = minISO...maxISO
                     self.manualShutterRange = minShutter...maxShutter
                     self.manualISO = initialISO
                     self.manualShutterSeconds = initialShutter
-                } else {
-                    self.manualExposureEnabled = false
                 }
                 if manualFocusAvailable {
                     self.manualFocusPosition = initialFocus
-                } else {
-                    self.manualFocusEnabled = false
                 }
                 self.simulatedApertureRange = cinematicCapability.1...cinematicCapability.2
                 self.simulatedAperture = cinematicCapability.3
@@ -779,6 +777,10 @@ final class CameraManager: NSObject, ObservableObject {
     func focus(at layerPoint: CGPoint) {
         guard let layer = previewLayer else { return }
         let point = layer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+        if manualFocusEnabled {
+            setManualFocusEnabled(false)
+        }
+        let preserveManualExposure = manualExposureEnabled
         sessionQueue.async { [weak self] in
             guard let device = self?.activeDevice else { return }
             do {
@@ -789,7 +791,9 @@ final class CameraManager: NSObject, ObservableObject {
                 }
                 if device.isExposurePointOfInterestSupported {
                     device.exposurePointOfInterest = point
-                    device.exposureMode = .continuousAutoExposure
+                    if !preserveManualExposure && device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
                 }
                 device.unlockForConfiguration()
             } catch {
