@@ -4,6 +4,8 @@ import XCTest
 final class CameraModeTests: XCTestCase {
     func testCaptureModesAreDistinctAndStable() {
         XCTAssertEqual(CameraCaptureMode.photo.rawValue, "PHOTO")
+        XCTAssertEqual(CameraCaptureMode.portrait.rawValue, "PORTRAIT")
+        XCTAssertEqual(CameraCaptureMode.cinematic.rawValue, "CINEMATIC")
         XCTAssertEqual(CameraCaptureMode.video.rawValue, "VIDEO")
         XCTAssertEqual(Set(CameraCaptureMode.allCases.map(\.rawValue)).count, CameraCaptureMode.allCases.count)
     }
