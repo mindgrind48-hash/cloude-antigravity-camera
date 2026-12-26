@@ -63,6 +63,15 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var captureMode: CameraCaptureMode = .photo
     @Published var flashMode: CameraFlashMode = .auto
     @Published var exposureBias: Float = 0
+    @Published private(set) var manualExposureSupported = false
+    @Published var manualExposureEnabled = false
+    @Published private(set) var manualISORange: ClosedRange<Float> = 25...1600
+    @Published private(set) var manualShutterRange: ClosedRange<Double> = 1.0 / 8000.0...0.5
+    @Published var manualISO: Float = 100
+    @Published var manualShutterSeconds: Double = 1.0 / 60.0
+    @Published private(set) var manualFocusSupported = false
+    @Published var manualFocusEnabled = false
+    @Published var manualFocusPosition: Float = 0.5
     @Published var errorMessage: String?
 
     private let sessionQueue = DispatchQueue(label: "com.mindgrind48hash.gemcamera.session")
@@ -172,6 +181,21 @@ final class CameraManager: NSObject, ObservableObject {
             let rawAvailable = !self.photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
             let livePhotoAvailable = self.photoOutput.isLivePhotoCaptureSupported
             self.photoOutput.isLivePhotoCaptureEnabled = livePhotoAvailable
+
+            let format = device.activeFormat
+            let minISO = format.minISO
+            let maxISO = format.maxISO
+            let minShutter = CMTimeGetSeconds(format.minExposureDuration)
+            let maxShutter = CMTimeGetSeconds(format.maxExposureDuration)
+            let manualExposureAvailable = device.isExposureModeSupported(.custom) &&
+                minISO > 0 && maxISO >= minISO &&
+                minShutter.isFinite && maxShutter.isFinite &&
+                minShutter > 0 && maxShutter >= minShutter
+            let manualFocusAvailable = device.isLockingFocusWithCustomLensPositionSupported
+            let initialISO = min(max(device.iso, minISO), maxISO)
+            let initialShutter = min(max(CMTimeGetSeconds(device.exposureDuration), minShutter), maxShutter)
+            let initialFocus = device.lensPosition
+
             let cinematicCapability: (Bool, Float, Float, Float)
             if #available(iOS 26.0, *), input.isCinematicVideoCaptureSupported {
                 let format = device.activeFormat
@@ -195,6 +219,21 @@ final class CameraManager: NSObject, ObservableObject {
                 if !rawAvailable { self.rawCaptureEnabled = false }
                 self.livePhotoSupported = livePhotoAvailable
                 if !livePhotoAvailable { self.livePhotoEnabled = false }
+                self.manualExposureSupported = manualExposureAvailable
+                self.manualFocusSupported = manualFocusAvailable
+                if manualExposureAvailable {
+                    self.manualISORange = minISO...maxISO
+                    self.manualShutterRange = minShutter...maxShutter
+                    self.manualISO = initialISO
+                    self.manualShutterSeconds = initialShutter
+                } else {
+                    self.manualExposureEnabled = false
+                }
+                if manualFocusAvailable {
+                    self.manualFocusPosition = initialFocus
+                } else {
+                    self.manualFocusEnabled = false
+                }
                 self.simulatedApertureRange = cinematicCapability.1...cinematicCapability.2
                 self.simulatedAperture = cinematicCapability.3
                 self.refreshZoomPresets(for: device)
@@ -491,6 +530,20 @@ final class CameraManager: NSObject, ObservableObject {
                 self.photoOutput.isAppleProRAWEnabled = false
             }
             let rawAvailable = !self.photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+            let newFormat = newDevice.activeFormat
+            let minISO = newFormat.minISO
+            let maxISO = newFormat.maxISO
+            let minShutter = CMTimeGetSeconds(newFormat.minExposureDuration)
+            let maxShutter = CMTimeGetSeconds(newFormat.maxExposureDuration)
+            let manualExposureAvailable = newDevice.isExposureModeSupported(.custom) &&
+                minISO > 0 && maxISO >= minISO &&
+                minShutter.isFinite && maxShutter.isFinite &&
+                minShutter > 0 && maxShutter >= minShutter
+            let manualFocusAvailable = newDevice.isLockingFocusWithCustomLensPositionSupported
+            let initialISO = min(max(newDevice.iso, minISO), maxISO)
+            let initialShutter = min(max(CMTimeGetSeconds(newDevice.exposureDuration), minShutter), maxShutter)
+            let initialFocus = newDevice.lensPosition
+
             self.session.commitConfiguration()
 
             var apertureRange: ClosedRange<Float> = 2...16
@@ -516,6 +569,21 @@ final class CameraManager: NSObject, ObservableObject {
                 if !rawAvailable { self.rawCaptureEnabled = false }
                 self.livePhotoSupported = livePhotoAvailable
                 if !livePhotoAvailable { self.livePhotoEnabled = false }
+                self.manualExposureSupported = manualExposureAvailable
+                self.manualFocusSupported = manualFocusAvailable
+                if manualExposureAvailable {
+                    self.manualISORange = minISO...maxISO
+                    self.manualShutterRange = minShutter...maxShutter
+                    self.manualISO = initialISO
+                    self.manualShutterSeconds = initialShutter
+                } else {
+                    self.manualExposureEnabled = false
+                }
+                if manualFocusAvailable {
+                    self.manualFocusPosition = initialFocus
+                } else {
+                    self.manualFocusEnabled = false
+                }
                 self.simulatedApertureRange = apertureRange
                 self.simulatedAperture = aperture
                 if self.captureMode == .cinematic && !keepCinematic {
@@ -563,6 +631,146 @@ final class CameraManager: NSObject, ObservableObject {
             } catch {
                 DispatchQueue.main.async {
                     self.errorMessage = "Exposure could not be changed."
+                }
+            }
+        }
+    }
+
+    func setManualExposureEnabled(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            guard device.isExposureModeSupported(.custom) else {
+                DispatchQueue.main.async { self.manualExposureEnabled = false }
+                return
+            }
+
+            do {
+                try device.lockForConfiguration()
+                if enabled {
+                    let format = device.activeFormat
+                    let minISO = format.minISO
+                    let maxISO = format.maxISO
+                    let minSeconds = CMTimeGetSeconds(format.minExposureDuration)
+                    let maxSeconds = CMTimeGetSeconds(format.maxExposureDuration)
+                    guard minISO > 0, maxISO >= minISO,
+                          minSeconds.isFinite, maxSeconds.isFinite,
+                          minSeconds > 0, maxSeconds >= minSeconds else {
+                        device.unlockForConfiguration()
+                        DispatchQueue.main.async { self.manualExposureEnabled = false }
+                        return
+                    }
+
+                    let iso = min(max(device.iso, minISO), maxISO)
+                    let seconds = min(max(CMTimeGetSeconds(device.exposureDuration), minSeconds), maxSeconds)
+                    let duration = CMTime(seconds: seconds, preferredTimescale: 1_000_000_000)
+                    device.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
+
+                    DispatchQueue.main.async {
+                        self.manualISORange = minISO...maxISO
+                        self.manualShutterRange = minSeconds...maxSeconds
+                        self.manualISO = iso
+                        self.manualShutterSeconds = seconds
+                        self.manualExposureEnabled = true
+                    }
+                } else if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                    DispatchQueue.main.async {
+                        self.manualExposureEnabled = false
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorMessage = "Manual exposure could not be changed: \\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func setManualExposure(iso requestedISO: Float, shutterSeconds requestedSeconds: Double) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice,
+                  self.manualExposureEnabled,
+                  device.isExposureModeSupported(.custom) else { return }
+
+            let format = device.activeFormat
+            let minimumISO = format.minISO
+            let maximumISO = format.maxISO
+            let minimumSeconds = CMTimeGetSeconds(format.minExposureDuration)
+            let maximumSeconds = CMTimeGetSeconds(format.maxExposureDuration)
+            guard minimumISO > 0, maximumISO >= minimumISO,
+                  minimumSeconds.isFinite, maximumSeconds.isFinite,
+                  minimumSeconds > 0, maximumSeconds >= minimumSeconds else { return }
+
+            let iso = min(max(requestedISO, minimumISO), maximumISO)
+            let seconds = min(max(requestedSeconds, minimumSeconds), maximumSeconds)
+            let duration = CMTime(seconds: seconds, preferredTimescale: 1_000_000_000)
+
+            do {
+                try device.lockForConfiguration()
+                device.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.manualISO = iso
+                    self.manualShutterSeconds = seconds
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorMessage = "Manual exposure could not be applied."
+                }
+            }
+        }
+    }
+
+    func setManualFocusEnabled(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            guard device.isLockingFocusWithCustomLensPositionSupported else {
+                DispatchQueue.main.async { self.manualFocusEnabled = false }
+                return
+            }
+
+            do {
+                try device.lockForConfiguration()
+                if enabled {
+                    let position = min(max(device.lensPosition, 0), 1)
+                    device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
+                    DispatchQueue.main.async {
+                        self.manualFocusPosition = position
+                        self.manualFocusEnabled = true
+                    }
+                } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                    DispatchQueue.main.async {
+                        self.manualFocusEnabled = false
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorMessage = "Manual focus could not be changed."
+                }
+            }
+        }
+    }
+
+    func setManualFocusPosition(_ requestedPosition: Float) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice,
+                  self.manualFocusEnabled,
+                  device.isLockingFocusWithCustomLensPositionSupported else { return }
+
+            let position = min(max(requestedPosition, 0), 1)
+            do {
+                try device.lockForConfiguration()
+                device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.manualFocusPosition = position
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorMessage = "Manual focus could not be applied."
                 }
             }
         }
