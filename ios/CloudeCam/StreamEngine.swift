@@ -11,11 +11,19 @@ final class StreamEngine: ObservableObject {
     // Performance & workflow modes
     @Published var lowestLatency = false {
         didSet {
-            guard lowestLatency != oldValue else { return }
+            guard lowestLatency != oldValue, !suppress else { return }
             effects.update { $0.lowestLatency = self.lowestLatency }
             if lowestLatency {
+                suppress = true
                 stabilization = 0
                 rawPassthrough = false
+                toneMapLog = false
+                cinematic = false
+                retouchEnabled = false
+                background = .none
+                if colorProfile != .srgb { colorProfile = .srgb }
+                suppress = false
+                status = "Lowest Latency ON (8-bit sRGB, effects/stab/Cinematic off)"
             }
             reconfigure()
         }
@@ -54,11 +62,23 @@ final class StreamEngine: ObservableObject {
     @Published var cinematicSupported = true
     @Published var lastConfigError = ""
 
-    // Capture format
-    @Published var lens: Lens = .backWide { didSet { if lens != oldValue { lensOrCinematicChanged() } } }
-    @Published var cinematic = false { didSet { if cinematic != oldValue { lensOrCinematicChanged() } } }
-    @Published var mode = VideoMode(width: 1920, height: 1080) { didSet { if mode != oldValue { modeChanged() } } }
-    @Published var fps = 30 { didSet { if fps != oldValue { reconfigure() } } }
+    // Capture format — DEFAULT: Back Main camera, 4K (3840x2160), 30 fps, Cinematic ON (f/2.0)
+    @Published var lens: Lens = .backWide { didSet { if lens != oldValue && !suppress { lensOrCinematicChanged() } } }
+    @Published var cinematic = true {
+        didSet {
+            guard cinematic != oldValue, !suppress else { return }
+            if cinematic {
+                suppress = true
+                if lowestLatency { lowestLatency = false }
+                manualFocus = false
+                centerStage = false
+                suppress = false
+            }
+            lensOrCinematicChanged()
+        }
+    }
+    @Published var mode = VideoMode(width: 3840, height: 2160) { didSet { if mode != oldValue && !suppress { modeChanged() } } }
+    @Published var fps = 30 { didSet { if fps != oldValue && !suppress { reconfigure() } } }
     @Published var options: [ModeOption] = []
     @Published var crop = 0 { didSet { if crop != oldValue { camera.setCrop(crop) } } }
     /// 0 = Auto (Horizon via RotationCoordinator), 1 = 0°, 2 = 90°, 3 = 180°, 4 = 270°
@@ -189,6 +209,7 @@ final class StreamEngine: ObservableObject {
     private var configDirty = false
     private var confirmedColor: ColorProfile = .srgb
     private var standardHDRActive = false
+    private var hdrUsesP3 = false
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
@@ -230,9 +251,11 @@ final class StreamEngine: ObservableObject {
             let out = self.effects.process(pb, fps: self.fps)
             let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
             self.countLock.lock()
-            let changed = (w != self.encW || h != self.encH)
+            let busy = self.configInFlight
+            let changed = (!busy && (w != self.encW || h != self.encH))
             if changed { self.encW = w; self.encH = h }
             self.countLock.unlock()
+            if busy { return }
             if changed {
                 DispatchQueue.main.async { self.reconfigureEncoder() }
                 return
@@ -291,7 +314,7 @@ final class StreamEngine: ObservableObject {
             .sink { [weak self] _ in
                 guard let self, !self.statePending else { return }
                 self.statePending = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.statePending = false; self.sendState() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.statePending = false; self.sendState() }
             }.store(in: &bag)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -333,7 +356,7 @@ final class StreamEngine: ObservableObject {
                 }
                 self.server.start()
                 self.started = true
-                self.refreshOptions()
+                self.applyStartupDefaults()
                 self.reconfigure()
                 self.status = "Waiting for PC"
             } else {
@@ -393,6 +416,25 @@ final class StreamEngine: ObservableObject {
         cinematicSupported = camera.cinematicSupported(for: lens)
     }
 
+    /// Picks Back Main 4K@30 Cinematic when supported, falling back cleanly:
+    /// Main 4K@30 Cinematic -> Main 1080p@30 Cinematic -> Main 4K@30 Standard -> Main 1080p@30 Standard.
+    private func applyStartupDefaults() {
+        let cinOpts = CameraController.availableModes(lens: .backWide, cinematic: true)
+        let stdOpts = CameraController.availableModes(lens: .backWide, cinematic: false)
+        let choice = CaptureCapabilityRules.resolveStartupDefault(
+            cinematicModes: cinOpts.map { ($0.mode.width, $0.mode.height, $0.fps) },
+            standardModes: stdOpts.map { ($0.mode.width, $0.mode.height, $0.fps) }
+        )
+        suppress = true
+        lens = .backWide
+        cinematic = choice.cinematic
+        mode = VideoMode(width: choice.width, height: choice.height)
+        fps = choice.fps
+        aperture = 2.0
+        suppress = false
+        refreshOptions()
+    }
+
     private func refreshOptions() {
         options = CameraController.availableModes(lens: lens, cinematic: cinematic)
         if options.isEmpty {
@@ -433,6 +475,7 @@ final class StreamEngine: ObservableObject {
         }
         configInFlight = true
         configDirty = false
+        effects.resetTransientState()
         refreshColorCapabilities()
 
         let wantLens = lens
@@ -457,6 +500,10 @@ final class StreamEngine: ObservableObject {
             self.active10Bit = r.output10Bit
             self.confirmedColor = r.activeColor
             self.standardHDRActive = r.standardHDRActive
+            self.hdrUsesP3 = r.hdrUsesP3
+
+            // Reset encW/encH so the first post-config frame matches cleanly without double-reconfigure!
+            self.countLock.lock(); self.encW = wantMode.width; self.encH = wantMode.height; self.countLock.unlock()
 
             // Sync UI state to the ACTUAL confirmed profile (never silently lie!)
             if self.colorProfile != r.activeColor && !self.lowestLatency {
@@ -526,11 +573,13 @@ final class StreamEngine: ObservableObject {
             codec: codec, width: sw, height: sh, fps: fps,
             bitrate: Int(effectiveBitrateMbps * 1_000_000),
             colorProfile: confirmedColor, captureIs10Bit: active10Bit,
-            lowestLatency: lowestLatency, forceRec709Signaling: forceRec709
+            lowestLatency: lowestLatency, forceRec709Signaling: forceRec709,
+            hdrUsesP3: hdrUsesP3
         )
+        // Tight low-latency send queue budget prevents stale 400ms buffering after mode switches!
         server.sendBudgetBytes = lowestLatency
-            ? max(200_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.2))
-            : max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))
+            ? max(100_000, min(900_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.06)))
+            : max(150_000, min(1_800_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.14)))
         sendHello()
     }
 
@@ -538,6 +587,7 @@ final class StreamEngine: ObservableObject {
     private var streamH: Int { countLock.lock(); defer { countLock.unlock() }; return encH > 0 ? encH : mode.height }
 
     private func sendHello() {
+        let alreadyRec709 = toneMapLog && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)
         let d: [String: Any] = [
             "v": 2,
             "name": UIDevice.current.name,
@@ -546,7 +596,11 @@ final class StreamEngine: ObservableObject {
             "fps": fps,
             "codec": codec.wire,
             "bitDepth": encoder.is10Bit ? 10 : 8,
-            "colorProfile": confirmedColor.rawValue,
+            // CRITICAL: Report "srgb" wire profile when phone already converted HDR/Log -> Rec.709
+            // so Windows NEVER applies a second Rec.709 tone-map pass!
+            "colorProfile": alreadyRec709 ? "srgb" : confirmedColor.rawValue,
+            "sourceProfile": confirmedColor.rawValue,
+            "toneMappedOnPhone": alreadyRec709,
             "colorActive": camera.activeColorName,
             "standardHDR": standardHDRActive,
             "cinematic": cinematicActive,
@@ -599,7 +653,8 @@ final class StreamEngine: ObservableObject {
     }
 
     func resetDefaults() {
-        lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = true
+        suppress = true
+        lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = false
         zoom = 1; exposureBias = 0; manualExposure = false; manualFocus = false; manualWB = false
         lockExposure = false; lockFocus = false; torchPct = 0
         background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; vignette = 0; lutIntensity = 1
@@ -608,6 +663,10 @@ final class StreamEngine: ObservableObject {
         stabilization = 0; lowLightBoost = true; centerStage = false
         orientation = 0; crop = 0; mirrored = false; dimScreen = false
         audioMuted = false; audioGain = 1.0; audioHPF = false; audioVoiceIso = false
+        suppress = false
+        applyStartupDefaults()
+        updateEffectsColorFlags()
+        reconfigure()
     }
 
     func tapFocus(_ normalized: CGPoint) { camera.focus(at: normalized, cinematic: cinematicActive) }
@@ -729,6 +788,7 @@ final class StreamEngine: ObservableObject {
             "standardHDRSupported": availableProfiles.contains(.hdr),
             "rawPass": rawPassthrough,
             "toneMapLog": toneMapLog,
+            "toneMappedOnPhone": (toneMapLog && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)),
             "bitDepth": encoder.is10Bit ? 10 : 8,
             "lens": lens.rawValue, "lenses": availLenses,
             "cinematic": cinematic, "cinematicActive": cinematicActive,

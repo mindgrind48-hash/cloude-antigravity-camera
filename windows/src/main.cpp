@@ -104,9 +104,10 @@ std::atomic<uint64_t> g_rxPackets{0}, g_rxBytes{0}, g_decoded{0}, g_decodeN{0}, 
 std::atomic<uint64_t> g_texUploads{0}, g_displayedFrames{0};
 std::atomic<bool> g_decReady{false}, g_decInitPending{false}, g_decHw{false}, g_sawKeyframe{false};
 std::atomic<int> g_streamFps{30}, g_streamBitDepth{8};
+std::atomic<bool> g_phoneToneMapped{false};
 std::string g_decMft, g_decOutFmt, g_decErr, g_transErr, g_pvErr, g_rndErr, g_helloCodec, g_helloProfile = "srgb";
 double g_rxFps = 0, g_rxMbps = 0, g_decFps = 0, g_decMs = 0, g_vcamFps = 0;
-uint64_t g_lastUploadedSeq = 0;
+std::atomic<uint64_t> g_lastUploadedSeq{0};
 auto g_appStart = std::chrono::steady_clock::now();
 
 double NowSec() {
@@ -290,12 +291,16 @@ void RunSession(SOCKET s, const std::wstring& via) {
             int hh = std::max(2, js::Int(j, "height", 1080));
             int fps = std::max(1, js::Int(j, "fps", 30));
             int bitDepth = js::Int(j, "bitDepth", 8);
+            bool phoneTM = js::Bool(j, "toneMappedOnPhone", false);
             std::string codec = js::Raw(j, "codec"); if (codec.empty()) codec = "h264";
-            std::string cp = js::Raw(j, "colorProfile"); if (cp.empty()) cp = "srgb";
+            std::string cp = phoneTM ? "srgb" : js::Raw(j, "colorProfile");
+            if (cp.empty()) cp = "srgb";
 
             g_streamFps.store(fps);
             g_streamBitDepth.store(bitDepth);
+            g_phoneToneMapped.store(phoneTM);
             g_bridge.SetColorProfile(cp);
+            g_lastUploadedSeq = 0;
             g_decInitPending = true;
             g_sawKeyframe = false;
             {
@@ -810,7 +815,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         // Local preview upload (completely skipped when paused!)
         if (!paused) {
             uint64_t curSeq = g_bridge.PreviewSeq();
-            if (curSeq != g_lastUploadedSeq && g_bridge.GetPreview(pvPx, pvW, pvH, &curSeq)) {
+            if (curSeq != g_lastUploadedSeq.load() && g_bridge.GetPreview(pvPx, pvW, pvH, &curSeq)) {
                 if ((g_scopes.showHistogram || g_scopes.showWaveform) && (++scopeTick % 3 == 0)) {
                     g_scopeData.Compute(pvPx.data(), pvW, pvH);
                 }
@@ -821,7 +826,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                     uploadSrc = assistPx.data();
                 }
                 if (UploadPreviewTexture(uploadSrc, pvW, pvH)) {
-                    g_lastUploadedSeq = curSeq;
+                    g_lastUploadedSeq.store(curSeq);
                     g_displayedFrames++;
                 }
             }

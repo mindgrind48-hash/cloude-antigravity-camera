@@ -12,6 +12,7 @@
 #include <vector>
 #include "stb_image.h"
 #include "json_mini.h"
+#include "color_convert.h"
 
 struct Lut3D {
     int size = 0;
@@ -235,36 +236,11 @@ struct SceneState {
                     float b = (p & 255) / 255.0f;
 
                     if (color.toneMapLog) {
-                        // Accurate HDR / HLG / Apple Log -> Rec.709 conversion for Virtual Cam & MP4 recording
-                        if (color.activeProfile == "hlg" || color.activeProfile == "dv") {
-                            auto hlgLin = [](float e) {
-                                e = std::clamp(e, 0.0f, 1.0f);
-                                return (e <= 0.5f) ? (e * e / 3.0f) : ((std::exp((e - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f);
-                            };
-                            auto lin709 = [](float l) {
-                                l = std::max(0.0f, l);
-                                l = std::min(1.0f, l / (1.0f + 0.35f * l));
-                                return (l < 0.018f) ? (4.5f * l) : (1.099f * std::pow(l, 0.45f) - 0.099f);
-                            };
-                            float lr = hlgLin(r) * 1.85f, lg = hlgLin(g) * 1.85f, lb = hlgLin(b) * 1.85f;
-                            r = lin709( 1.6605f * lr - 0.5876f * lg - 0.0728f * lb);
-                            g = lin709(-0.1246f * lr + 1.1329f * lg - 0.0083f * lb);
-                            b = lin709(-0.0182f * lr - 0.1006f * lg + 1.1187f * lb);
-                        } else if (color.activeProfile == "hdr") {
-                            auto shoulder = [](float v) {
-                                v = std::clamp(v, 0.0f, 1.0f);
-                                float s = v / (0.82f + 0.18f * v);
-                                return std::clamp(s * (0.94f + 0.06f * s), 0.0f, 1.0f);
-                            };
-                            r = shoulder(r); g = shoulder(g); b = shoulder(b);
-                        } else {
-                            auto logCurve = [](float v) {
-                                v = std::max(0.0f, std::min(1.0f, (v - 0.06f) / 0.86f));
-                                return v * v * (3.0f - 2.0f * v);
-                            };
-                            r = logCurve(r); g = logCurve(g); b = logCurve(b);
-                            float lum = r * 0.2627f + g * 0.6780f + b * 0.0593f;
-                            r = lum + (r - lum) * 1.24f; g = lum + (g - lum) * 1.24f; b = lum + (b - lum) * 1.24f;
+                        // Uses the single shared official Apple Log / BT.2100 HLG / Standard HDR converter.
+                        // Never runs on "srgb" (including when iPhone already tone-mapped to Rec.709!).
+                        ToneMapKind tk = ToneMapKindForProfile(color.activeProfile);
+                        if (tk != ToneMapKind::None) {
+                            ApplyRec709Conversion(r, g, b, tk);
                         }
                     }
                     if (hasLut) {

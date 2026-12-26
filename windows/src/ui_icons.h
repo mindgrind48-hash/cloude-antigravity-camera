@@ -11,6 +11,7 @@ enum class Kind {
     Aperture,
     Camera,
     Color,
+    Effects,
     Audio,
     Scenes,
     Scopes,
@@ -66,6 +67,17 @@ inline void Draw(ImDrawList* dl, Kind k, ImVec2 center, float size, ImU32 col) {
         dl->AddCircleFilled(ImVec2(cx + r * 0.28f, cy - r * 0.28f), r * 0.17f, col);
         dl->AddCircleFilled(ImVec2(cx - r * 0.26f, cy + r * 0.34f), r * 0.17f, col);
         dl->AddCircleFilled(ImVec2(cx + r * 0.34f, cy + r * 0.22f), r * 0.17f, col);
+        break;
+    }
+    case Kind::Effects: {
+        // 4-point sparkle + small accent star (Retouch / BG Effects)
+        ImVec2 star[8] = {
+            ImVec2(cx, cy - r), ImVec2(cx + r * 0.24f, cy - r * 0.24f),
+            ImVec2(cx + r, cy), ImVec2(cx + r * 0.24f, cy + r * 0.24f),
+            ImVec2(cx, cy + r), ImVec2(cx - r * 0.24f, cy + r * 0.24f),
+            ImVec2(cx - r, cy), ImVec2(cx - r * 0.24f, cy - r * 0.24f)
+        };
+        dl->AddPolyline(star, 8, col, ImDrawFlags_Closed, t * 0.9f);
         break;
     }
     case Kind::Audio: {

@@ -193,6 +193,7 @@ int main() {
     bool all = true;
     all &= RenderShot(dev.Get(), ctx.Get(), 1920, 1080, 1.00f, 1280, 720, false, 0, "shots/shot_1920x1080_100pct.png");
     all &= RenderShot(dev.Get(), ctx.Get(), 1920, 1080, 1.25f, 1280, 720, false, 1, "shots/shot_1920x1080_125pct.png");
+    all &= RenderShot(dev.Get(), ctx.Get(), 1920, 1080, 1.00f, 1280, 720, false, 2, "shots/shot_effects_tab.png");
     all &= RenderShot(dev.Get(), ctx.Get(), 1120, 720,  1.00f, 1280, 720, false, 0, "shots/shot_1120x720_compact.png");
     all &= RenderShot(dev.Get(), ctx.Get(), 1920, 1080, 1.00f, 720, 1280, false, 0, "shots/shot_portrait_preview.png");
     all &= RenderShot(dev.Get(), ctx.Get(), 1920, 1080, 1.00f, 1280, 720, true,  0, "shots/shot_idle_paused.png");

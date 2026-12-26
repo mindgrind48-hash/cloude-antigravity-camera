@@ -37,7 +37,7 @@ private struct InfoPopup: Identifiable {
 /// and 1-minute PC-connected pure-black GPU-saving blank screen.
 struct ContentView: View {
     @EnvironmentObject var e: StreamEngine
-    @State private var activeTab = 0 // 0=Cam, 1=Color/Log, 2=Retouch/BG, 3=Audio/Mic, 4=Guides
+    @State private var activeTab = 0 // 0=Cam, 1=Exposure, 2=Color, 3=Beauty, 4=Audio, 5=Guides
     @State private var showDrawer = true
     @State private var photoItem: PhotosPickerItem?
     @State private var showLUTPicker = false
@@ -110,13 +110,13 @@ struct ContentView: View {
                 Circle().fill(e.connected ? .green : .orange).frame(width: 8, height: 8)
                 hudPill(e.lens.rawValue, e.mode.label + "@" + "\(e.fps)") { activeTab = 0; showDrawer = true }
                 hudPill("CODEC", "\(e.codec.rawValue)") { activeTab = 0; showDrawer = true }
-                hudPill("COLOR", e.colorProfile.rawValue.uppercased() + (e.rawPassthrough ? " RAW" : "")) { activeTab = 1; showDrawer = true }
+                hudPill("COLOR", e.colorProfile.rawValue.uppercased() + (e.rawPassthrough ? " RAW" : "")) { activeTab = 2; showDrawer = true }
                 hudPill("CROP", CameraController.cropNames[e.crop]) { activeTab = 0; showDrawer = true }
                 if e.cinematicActive {
                     hudPill("IRIS", "f/\(String(format: "%.1f", e.aperture))") { activeTab = 0; showDrawer = true }
                 }
-                hudPill("ISO", e.manualExposure ? "\(Int(e.iso))" : "AUTO") { activeTab = 0; showDrawer = true }
-                hudPill("WB", e.manualWB ? "\(Int(e.kelvin))K" : "AUTO") { activeTab = 0; showDrawer = true }
+                hudPill("ISO", e.manualExposure ? "\(Int(e.iso))" : "AUTO") { activeTab = 1; showDrawer = true }
+                hudPill("WB", e.manualWB ? "\(Int(e.kelvin))K" : "AUTO") { activeTab = 1; showDrawer = true }
                 if e.lowestLatency {
                     Text("LOW LAT").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 3)
                         .background(Color.green.opacity(0.28)).cornerRadius(5)
@@ -164,20 +164,23 @@ struct ContentView: View {
     // MARK: Bottom Action Bar
 
     private var hudBottomBar: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(["Cam", "Color", "Retouch", "Audio", "Guides"].enumerated()), id: \.offset) { idx, name in
-                Button(name) {
-                    e.touch()
-                    if activeTab == idx && showDrawer { showDrawer = false }
-                    else { activeTab = idx; showDrawer = true }
+        HStack(spacing: 5) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(["Cam", "Exp", "Color", "Beauty", "Audio", "Guides"].enumerated()), id: \.offset) { idx, name in
+                        Button(name) {
+                            e.touch()
+                            if activeTab == idx && showDrawer { showDrawer = false }
+                            else { activeTab = idx; showDrawer = true }
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(showDrawer && activeTab == idx ? Color.white : Color.white.opacity(0.14))
+                        .foregroundStyle(showDrawer && activeTab == idx ? .black : .white)
+                        .cornerRadius(8)
+                    }
                 }
-                .font(.caption.bold())
-                .padding(.horizontal, 9).padding(.vertical, 6)
-                .background(showDrawer && activeTab == idx ? Color.white : Color.white.opacity(0.14))
-                .foregroundStyle(showDrawer && activeTab == idx ? .black : .white)
-                .cornerRadius(8)
             }
-            Spacer()
             Button(action: { e.touch(); e.setLocalRecording(!e.localRecording) }) {
                 Circle().fill(e.localRecording ? .red : .white.opacity(0.25))
                     .overlay(Circle().stroke(Color.white, lineWidth: 2))
@@ -204,9 +207,10 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 9) {
                     switch activeTab {
                     case 0: cameraTab
-                    case 1: colorTab
-                    case 2: retouchTab
-                    case 3: audioTab
+                    case 1: exposureTab
+                    case 2: colorTab
+                    case 3: retouchTab
+                    case 4: audioTab
                     default: guidesTab
                     }
                 }.padding(.bottom, 4)
@@ -275,25 +279,32 @@ struct ContentView: View {
                 infoToggle("Low-light boost", $e.lowLightBoost,
                            "Brightens dim rooms cleanly at 24–30 fps by extending exposure automatically when light drops.",
                            "Automatically pauses above 30 fps (60/120 fps shutters are too short); can add mild motion blur in very dark rooms. Currently: \(e.camera.lowLightActive ? "ACTIVE" : (e.fps > 30 ? "Standby (>30 fps)" : "Standby (bright / unsupported)")).")
-                Toggle("Center Stage", isOn: $e.centerStage)
+                Toggle("Center Stage", isOn: $e.centerStage).disabled(e.cinematic)
             }.font(.caption)
+        }
+    }
+
+    private var exposureTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
             slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
-            slider("Flash \(Int(e.torchPct))%", $e.torchPct, 0...100)
+            slider("Flash / Torch \(Int(e.torchPct))%", $e.torchPct, 0...100)
             HStack {
                 Toggle("Lock AE", isOn: $e.lockExposure)
                 Toggle("Lock AF", isOn: $e.lockFocus)
-                Toggle("Auto blank 1m", isOn: $e.autoDim)
             }.font(.caption)
             Toggle("Manual exposure", isOn: $e.manualExposure).font(.caption)
             if e.manualExposure {
                 slider("ISO \(Int(e.iso))", $e.iso, 25...3200)
                 slider("Shutter 1/\(Int(e.shutterDenominator))", $e.shutterDenominator, 30...1000)
             }
-            Toggle("Manual focus", isOn: $e.manualFocus).font(.caption)
-            if e.manualFocus { slider("Focus", $e.focusPosition, 0...1) }
+            Toggle("Manual focus", isOn: $e.manualFocus).font(.caption).disabled(e.cinematicActive)
+            if e.cinematicActive {
+                Text("Cinematic active: tap the live preview to rack-focus or use Lock AF.").font(.caption2).foregroundStyle(.secondary)
+            } else if e.manualFocus {
+                slider("Focus", $e.focusPosition, 0...1)
+            }
             Toggle("Manual white balance", isOn: $e.manualWB).font(.caption)
             if e.manualWB { slider("\(Int(e.kelvin)) K", $e.kelvin, 2500...8000) }
-            Button("Reset all adjustments") { e.resetDefaults() }.font(.caption)
         }
     }
 
@@ -333,9 +344,14 @@ struct ContentView: View {
 
     private var retouchTab: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if e.lowestLatency || e.rawPassthrough {
+                Text(e.lowestLatency ? "Bypassed while Lowest Latency Mode is ON." : "Bypassed while Raw Passthrough is ON (grade elsewhere).")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
             infoToggle("Pro Face Retouch (Freq. Separation)", $e.retouchEnabled,
-                       "Uses Vision face landmarks to smooth ONLY skin while preserving real pore texture, eyes, brows, lips, teeth & hair razor-sharp.",
+                       "Uses Vision face landmarks to smooth ONLY skin while preserving real pore texture, eyes, brows, lips, teeth & hair razor-sharp. Safe color-space-matched on HDR, HLG BT.2020 & Apple Log.",
                        "Adds GPU load; bypassed in Lowest Latency or Raw Passthrough modes.")
+                .disabled(e.lowestLatency || e.rawPassthrough)
             if e.retouchEnabled {
                 slider("Skin smoothing \(Int(e.retouchSmooth * 100))%", $e.retouchSmooth, 0...1)
                 slider("Pore texture keep \(Int(e.retouchTexture * 100))%", $e.retouchTexture, 0...1)
@@ -412,6 +428,9 @@ struct ContentView: View {
             Picker("Frame guide", selection: $e.guideAspect) {
                 Text("Off").tag(0); Text("16:9").tag(1); Text("9:16").tag(2); Text("2.39:1").tag(3); Text("4:3").tag(4); Text("1:1").tag(5)
             }.pickerStyle(.segmented)
+            Divider()
+            Toggle("Auto blank iPhone screen after 1 min", isOn: $e.autoDim).font(.caption)
+            Button("Reset all defaults (Back 4K30 Cinematic)") { e.resetDefaults() }.font(.caption)
         }
     }
 

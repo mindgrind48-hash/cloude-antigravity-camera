@@ -22,12 +22,14 @@ final class VideoEncoder {
     private var mismatchReported = false
     private var sessionGen: UInt64 = 0
     private var inflight = 0
+    private var lastInflightProgressTs: TimeInterval = 0
     private let maxInflight = 3 // Prevents Jetsam OOM crashes when 4K60 backs up!
 
     @discardableResult
     func configure(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int,
                    colorProfile: ColorProfile = .srgb, captureIs10Bit: Bool = false,
-                   lowestLatency: Bool = false, forceRec709Signaling: Bool = false) -> Bool {
+                   lowestLatency: Bool = false, forceRec709Signaling: Bool = false,
+                   hdrUsesP3: Bool = false) -> Bool {
         invalidate()
         guard width >= 2, height >= 2, (width & 1) == 0, (height & 1) == 0 else { return false }
 
@@ -96,7 +98,15 @@ final class VideoEncoder {
             case .log2:
                 // Intentionally inherit native Apple Log 2 / Apple Wide Gamut attachments from CVPixelBuffer
                 break
-            case .srgb, .hdr:
+            case .hdr:
+                if hdrUsesP3 {
+                    set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_P3_D65)
+                } else {
+                    set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+                }
+                set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
+                set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+            case .srgb:
                 set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
                 set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
                 set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -154,6 +164,7 @@ final class VideoEncoder {
         let ph = CVPixelBufferGetHeight(pixelBuffer)
         let pb10 = Self.is10BitBuffer(pixelBuffer)
 
+        let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         let s = session
         let gen = sessionGen
@@ -161,10 +172,15 @@ final class VideoEncoder {
         let force = wantKeyFrame
         let isHEVC = (codec == .hevc)
         let needNotifyMismatch = (s != nil && !dimMatch && !mismatchReported)
+        // Self-heal inflight counter if VideoToolbox ever drops a completion callback (>250ms stall)
+        if inflight >= maxInflight && (now - lastInflightProgressTs) > 0.25 {
+            inflight = 0
+        }
         let canAccept = (s != nil && dimMatch && (inflight < maxInflight || force))
         if needNotifyMismatch { mismatchReported = true }
         if canAccept {
             inflight += 1
+            if inflight == 1 { lastInflightProgressTs = now }
             wantKeyFrame = false
         }
         lock.unlock()
@@ -184,7 +200,10 @@ final class VideoEncoder {
         ) { [weak self] status, _, sampleBuffer in
             if let self {
                 self.lock.lock()
-                if self.sessionGen == gen && self.inflight > 0 { self.inflight -= 1 }
+                if self.sessionGen == gen && self.inflight > 0 {
+                    self.inflight -= 1
+                    self.lastInflightProgressTs = ProcessInfo.processInfo.systemUptime
+                }
                 self.lock.unlock()
             }
             guard status == noErr, let sampleBuffer else { return }

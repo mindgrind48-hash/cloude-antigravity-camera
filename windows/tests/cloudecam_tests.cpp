@@ -96,9 +96,36 @@ static void TestColorMatricesAndToneMap() {
     CHECK(ToneMapKindForProfile("hlg") == ToneMapKind::HLG, "hlg uses BT.2100 HLG->709");
     CHECK(ToneMapKindForProfile("log") == ToneMapKind::AppleLog, "log uses AppleLog->709");
     CHECK(ToneMapKindForProfile("srgb") == ToneMapKind::None, "srgb requires no tone map");
+    // Verify official HLG & Apple Log mid-gray brightness (MUST NOT crush dark!)
     uint32_t rh, gh, bh;
     YuvToRgbLimited(180, 110, 150, ColorMatrix::BT2020, true, rh, gh, bh, ToneMapKind::HLG);
     CHECK(rh <= 255 && gh <= 255 && bh <= 255, "HLG->Rec.709 stays within 8-bit bounds");
+
+    float hr = 0.50f, hg = 0.50f, hb = 0.50f;
+    ApplyRec709Conversion(hr, hg, hb, ToneMapKind::HLG);
+    CHECK(hr > 0.52f && hr < 0.64f, "HLG 0.50 stays bright (~0.57 sRGB), NOT crushed dark");
+
+    float hw = 0.75f, hwg = 0.75f, hwb = 0.75f;
+    ApplyRec709Conversion(hw, hwg, hwb, ToneMapKind::HLG);
+    CHECK(hw > 0.80f && hw < 0.94f, "HLG 0.75 diffuse white maps cleanly (~0.87 sRGB)");
+
+    float lr = 0.4883f, lg = 0.4883f, lb = 0.4883f;
+    ApplyRec709Conversion(lr, lg, lb, ToneMapKind::AppleLog);
+    CHECK(lr > 0.42f && lr < 0.50f, "Apple Log 18% gray (0.4883) maps cleanly (~0.46 sRGB)");
+
+    float lbk = 0.1505f, lbkg = 0.1505f, lbkb = 0.1505f;
+    ApplyRec709Conversion(lbk, lbkg, lbkb, ToneMapKind::AppleLog);
+    CHECK(lbk < 0.05f, "Apple Log black (0.1505) maps cleanly to black");
+
+    float sr = 0.50f, sg = 0.50f, sb = 0.50f;
+    ApplyRec709Conversion(sr, sg, sb, ToneMapKind::StandardHDR);
+    CHECK(fabs(sr - 0.50f) < 0.005f, "StandardHDR leaves mid-gray untouched");
+
+    // Soft BT.2020->BT.709 gamut map keeps extreme chroma non-negative without neon spikes
+    float gr, gg, gb;
+    Bt2020To709Soft(0.8f, 0.05f, 0.05f, gr, gg, gb);
+    CHECK(gr >= 0.0f && gg >= 0.0f && gb >= 0.0f, "Soft gamut map stays non-negative");
+
     uint32_t rs, gs, bs;
     YuvToRgbLimited(220, 128, 128, ColorMatrix::BT709, true, rs, gs, bs, ToneMapKind::StandardHDR);
     CHECK(rs <= 255 && gs <= 255 && bs <= 255, "StandardHDR->Rec.709 stays within 8-bit bounds");

@@ -32,7 +32,7 @@ public:
         Reset();
         w_ = w; h_ = h;
         lastError_.clear();
-        pipelined_ = (uint64_t)w * h * fps > 300000000ull;
+        pipelined_ = (uint64_t)w * h * fps > 550000000ull; // keep 4K60 zero-delay; pipeline only 4K120+
         const bool hevc = (codec == "hevc");
 
         const GUID subtypes[2] = {

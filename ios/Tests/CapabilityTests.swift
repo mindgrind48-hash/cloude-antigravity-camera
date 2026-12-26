@@ -87,6 +87,31 @@ struct CapabilityTests {
             }
         }
 
+        // 6. Startup default fallback chain: Back Main 4K30 Cinematic -> 1080p30 Cin -> 4K30 Std -> 1080p30 Std
+        let d1 = CaptureCapabilityRules.resolveStartupDefault(
+            cinematicModes: [(1920, 1080, [30]), (3840, 2160, [24, 30])],
+            standardModes: [(1920, 1080, [30, 60]), (3840, 2160, [30, 60])]
+        )
+        check(d1 == .init(width: 3840, height: 2160, fps: 30, cinematic: true), "Prefers Back 4K30 Cinematic")
+        let d2 = CaptureCapabilityRules.resolveStartupDefault(
+            cinematicModes: [(1920, 1080, [30])],
+            standardModes: [(3840, 2160, [30, 60])]
+        )
+        check(d2 == .init(width: 1920, height: 1080, fps: 30, cinematic: true), "Falls back to 1080p30 Cinematic")
+        let d3 = CaptureCapabilityRules.resolveStartupDefault(
+            cinematicModes: [],
+            standardModes: [(1920, 1080, [30]), (3840, 2160, [30, 60])]
+        )
+        check(d3 == .init(width: 3840, height: 2160, fps: 30, cinematic: false), "Falls back to 4K30 Standard")
+
+        // 7. Verified Apple Log & HLG -> Rec.709 conversion (must NOT crush middle gray dark!)
+        let (hR, _, _) = CaptureCapabilityRules.convertToRec709(r: 0.50, g: 0.50, b: 0.50, profile: .hlg)
+        check(hR > 0.52 && hR < 0.64, "HLG 0.50 maps bright (~0.57 sRGB)")
+        let (lR, _, _) = CaptureCapabilityRules.convertToRec709(r: 0.4883, g: 0.4883, b: 0.4883, profile: .log)
+        check(lR > 0.42 && lR < 0.50, "Apple Log 18% gray maps cleanly (~0.46 sRGB)")
+        let (sR, _, _) = CaptureCapabilityRules.convertToRec709(r: 0.50, g: 0.50, b: 0.50, profile: .hdr)
+        check(abs(sR - 0.50) < 0.005, "StandardHDR preserves mid-gray untouched")
+
         print("CloudeCam iOS capability tests: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

@@ -128,11 +128,11 @@ inline void DrawTabButtonRow(StudioUIContext& u, float uiScale) {
     static const TabDef tabs[7] = {
         { "Camera",  icons::Kind::Camera  },
         { "Color",   icons::Kind::Color   },
+        { "Effects", icons::Kind::Effects },
         { "Audio",   icons::Kind::Audio   },
         { "Scenes",  icons::Kind::Scenes  },
         { "Scopes",  icons::Kind::Scopes  },
-        { "Record",  icons::Kind::Record  },
-        { "Presets", icons::Kind::Presets }
+        { "Record",  icons::Kind::Record  }
     };
     float avail = ImGui::GetContentRegionAvail().x;
     float gap = 4.0f * uiScale;
@@ -325,12 +325,12 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
             ImGui::SameLine(); ImGui::TextDisabled("(%.0f Mbps active)", effBr);
         }
 
-        static const char* crops[] = {"16:9 Wide", "9:16 Vertical", "1:1 Square", "4:3", "3:4"};
+        static const char* crops[] = {"16:9 Wide", "9:16 Tall", "1:1 Square", "4:3 Wide", "3:4 Tall"};
         int crop = std::clamp(js::Int(stJson, "crop"), 0, 4);
         if (ImGui::Combo("Framing / Crop", &crop, crops, 5)) sendSet("crop", std::to_string(crop));
         ui::InfoTip("Square-Sensor / Framing Crop",
-                    "Natively crops 16:9 / 9:16 / 1:1 / 4:3 / 3:4 on square front sensors. Rear & Cinematic use clean software center-crop when dynamic ratio isn't supported.",
-                    "Switching aspect ratio on some formats briefly re-initializes the stream.", nullptr, uiScale);
+                    "16:9 Wide always outputs landscape (w > h); 9:16 Tall always outputs portrait (h > w). Uses native square-sensor crop when available, auto-corrects axis flips, and falls back to clean center-crop in Cinematic mode.",
+                    "Switching dynamic ratio on some formats briefly re-initializes the stream.", nullptr, uiScale);
 
         static const char* rots[] = {"Auto (Horizon)", "0 deg", "90 deg", "180 deg", "270 deg"};
         int ang = std::clamp(js::Int(stJson, "angle"), 0, 4);
@@ -543,15 +543,22 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
                     "Sends untouched 10-bit HDR/Log video directly to PC/editor without phone-side LUTs, retouch, or blur.",
                     "Capture/encoder 10-bit depth stays active whenever a 10-bit profile is chosen, even with Raw Passthrough OFF.", nullptr, uiScale);
 
+        bool phoneTM = js::Bool(stJson, "toneMappedOnPhone", false);
         bool tmPhone = js::Bool(stJson, "toneMapLog", false);
         if (ImGui::Checkbox("iPhone: Send HDR / Log as Rec.709", &tmPhone)) sendSet("toneMapLog", tmPhone ? "true" : "false");
         ui::InfoTip("Convert HDR / Log -> Rec.709 on iPhone",
-                    "Converts HLG, Standard HDR, Apple Log, and Log 2 into ready-to-use Rec.709 video directly on iPhone before streaming.",
+                    "Converts HLG, Standard HDR, Apple Log, and Log 2 into ready-to-use Rec.709 video directly on iPhone using official curves. PC auto-skips double conversion.",
                     "Outputs 8-bit Rec.709 instead of raw 10-bit Log/HDR. Turn OFF if grading raw 10-bit on PC.", nullptr, uiScale);
         ImGui::EndDisabled();
 
+        if (phoneTM) {
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.62f, 1.0f),
+                               "iPhone is already sending Rec.709 (PC skips double-conversion).");
+        }
+
         if (u.scene) {
             bool pcRec709 = u.scene->color.toneMapLog;
+            ImGui::BeginDisabled(phoneTM);
             if (ImGui::Button(pcRec709 ? "PC Convert HDR/Log -> Rec.709: ON" : "Convert HDR / Log -> Rec.709 (PC)", ImVec2(-1, 34.0f * uiScale))) {
                 u.scene->color.toneMapLog = !pcRec709;
                 if (u.settings) {
@@ -560,23 +567,26 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
                     if (u.onSaveSettings) u.onSaveSettings();
                 }
             }
+            ImGui::EndDisabled();
             ui::InfoTip("PC One-Click HDR / Log -> Rec.709",
-                        "Converts incoming HLG BT.2020 (true BT.2100 OETF^-1 + gamut matrix), Standard HDR, Apple Log & Log 2 into Rec.709 for Preview, Virtual Camera (OBS/Zoom/Teams), AND MP4 recording.",
+                        "Uses official Apple Log (Sept 2023) & BT.2100 HLG curves with soft gamut & highlight shoulder (never crushes mid-gray dark!). Applies to Preview, Virtual Camera, AND MP4 recording.",
                         "Uses CPU on full-res frames when active for Virtual Camera/Recording.", nullptr, uiScale);
         }
 
         if (u.settings) {
+            ImGui::BeginDisabled(phoneTM);
             if (ImGui::Checkbox("PC Preview Only: HDR / Log -> Rec.709", &u.settings->previewToneMapLog)) {
                 if (u.onPreviewToneMapChanged) u.onPreviewToneMapChanged(u.settings->previewToneMapLog);
                 if (u.onSaveSettings) u.onSaveSettings();
             }
+            ImGui::EndDisabled();
             ui::InfoTip("Preview-Only Tone Mapping",
                         "Gives flat Apple Log / HLG / HDR footage natural Rec.709 contrast ONLY in the PC preview window.",
                         "Does NOT alter the encoded stream, recording, or virtual camera output.", nullptr, uiScale);
         }
 
-        DrawSectionHeading("iPhone Image & Background", u.fonts);
-        ImGui::BeginDisabled(!linked);
+        DrawSectionHeading("iPhone Image Adjustments", u.fonts);
+        ImGui::BeginDisabled(!linked || js::Bool(stJson, "lowestLatency") || js::Bool(stJson, "rawPass"));
         float bri = js::Float(stJson, "bright", 0), con = js::Float(stJson, "contrast", 1);
         float sat = js::Float(stJson, "sat", 1), shp = js::Float(stJson, "sharp", 0), vig = js::Float(stJson, "vignette", 0);
         if (CleanSliderFloat("Brightness", &bri, -0.5f, 0.5f, "%+.2f", uiScale)) sendSet("bright", std::to_string(bri));
@@ -584,44 +594,15 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         if (CleanSliderFloat("Saturation", &sat, 0.0f, 2.0f, "%.2f", uiScale)) sendSet("sat", std::to_string(sat));
         if (CleanSliderFloat("Sharpness", &shp, 0.0f, 2.0f, "%.2f", uiScale)) sendSet("sharp", std::to_string(shp));
         if (CleanSliderFloat("Vignette", &vig, 0.0f, 2.0f, "%.2f", uiScale)) sendSet("vignette", std::to_string(vig));
-
-        DrawSectionHeading("Pro Face Retouch", u.fonts);
-        bool rt = js::Bool(stJson, "retouch");
-        if (ImGui::Checkbox("Frequency-Separation Retouch", &rt)) sendSet("retouch", rt ? "true" : "false");
-        ui::InfoTip("Frequency-Separation Retouch",
-                    "Smooths skin via Vision landmarks while preserving pore texture, eyes, brows, lips & teeth.",
-                    "Uses extra iPhone GPU; bypassed in Lowest Latency or Raw Passthrough.", nullptr, uiScale);
-        if (rt) {
-            float rs = js::Float(stJson, "retouchSmooth", 0.45f), tx = js::Float(stJson, "retouchTexture", 0.65f);
-            float sh = js::Float(stJson, "retouchShine", 0.35f), ue = js::Float(stJson, "retouchUnderEye", 0.25f);
-            float ec = js::Float(stJson, "retouchEye", 0.35f), tt = js::Float(stJson, "retouchTeeth", 0.25f);
-            float gl = js::Float(stJson, "retouchGlow", 0.0f), wm = js::Float(stJson, "retouchWarmth", 0.0f);
-            if (CleanSliderFloat("Skin Smooth", &rs, 0, 1, "%.2f", uiScale)) sendSet("retouchSmooth", std::to_string(rs));
-            if (CleanSliderFloat("Pore Texture", &tx, 0, 1, "%.2f", uiScale)) sendSet("retouchTexture", std::to_string(tx));
-            if (CleanSliderFloat("Shine Control", &sh, 0, 1, "%.2f", uiScale)) sendSet("retouchShine", std::to_string(sh));
-            if (CleanSliderFloat("Under-Eye Lift", &ue, 0, 1, "%.2f", uiScale)) sendSet("retouchUnderEye", std::to_string(ue));
-            if (CleanSliderFloat("Eye Clarity", &ec, 0, 1, "%.2f", uiScale)) sendSet("retouchEye", std::to_string(ec));
-            if (CleanSliderFloat("Teeth Brighten", &tt, 0, 1, "%.2f", uiScale)) sendSet("retouchTeeth", std::to_string(tt));
-            if (CleanSliderFloat("Soft-Skin Glow", &gl, 0, 1, "%.2f", uiScale)) sendSet("retouchGlow", std::to_string(gl));
-            if (CleanSliderFloat("Skin Warmth", &wm, -1, 1, "%+.2f", uiScale)) sendSet("retouchWarmth", std::to_string(wm));
-            ImGui::TextDisabled("Async Vision + 1/4-res blur for 4K60. Glow/Warmth are software styles.");
-        }
-
-        static const char* bgs[] = {"Off", "Blur", "Replace", "Green key", "Blue key"};
-        std::string curBg = js::Raw(stJson, "bg");
-        int bgIdx = 0; for (int i = 0; i < 5; ++i) if (curBg == bgs[i]) bgIdx = i;
-        if (ImGui::Combo("Background", &bgIdx, bgs, 5)) sendSet("bg", std::string("\"") + bgs[bgIdx] + "\"");
-        if (bgIdx == 1) {
-            float bl = js::Float(stJson, "blur", 18);
-            if (ImGui::SliderFloat("Blur radius", &bl, 4, 50)) sendSet("blur", std::to_string(bl));
-        }
         ImGui::EndDisabled();
 
         if (u.scene) {
             DrawSectionHeading("PC Grade & .cube LUT", u.fonts);
             ImGui::Checkbox("PC Grade Enabled", &u.scene->color.enabled);
             ImGui::SameLine();
+            ImGui::BeginDisabled(phoneTM);
             ImGui::Checkbox("PC Log -> Rec.709", &u.scene->color.toneMapLog);
+            ImGui::EndDisabled();
             if (ImGui::Button("Load .cube LUT...") && u.pickFile) {
                 std::string p = u.pickFile(L"Cube LUT (*.cube)\0*.cube\0All Files\0*.*\0");
                 if (!p.empty()) u.scene->color.lut.LoadCube(p);
@@ -642,8 +623,52 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         }
     }
 
-    // ===================== 3. AUDIO & MIC =====================
+    // ===================== 3. EFFECTS (RETOUCH & BACKGROUND) =====================
     else if (u.activeTab == 2) {
+        bool blocked = js::Bool(stJson, "lowestLatency") || js::Bool(stJson, "rawPass");
+        if (blocked) {
+            ImGui::TextColored(ImVec4(0.96f, 0.72f, 0.22f, 1.0f),
+                               js::Bool(stJson, "lowestLatency")
+                                   ? "Bypassed while Lowest Latency Mode is ON."
+                                   : "Bypassed while Raw Passthrough is ON (grade elsewhere).");
+        }
+        DrawSectionHeading("Pro Face Retouch", u.fonts);
+        ImGui::BeginDisabled(!linked || blocked);
+        bool rt = js::Bool(stJson, "retouch");
+        if (ImGui::Checkbox("Frequency-Separation Retouch", &rt)) sendSet("retouch", rt ? "true" : "false");
+        ui::InfoTip("Frequency-Separation Retouch",
+                    "Safe color-space-matched smoothing on SDR, Standard HDR, HLG BT.2020 & Apple Log without red shifts.",
+                    "Uses extra iPhone GPU; bypassed in Lowest Latency or Raw Passthrough.", nullptr, uiScale);
+        if (rt) {
+            float rs = js::Float(stJson, "retouchSmooth", 0.45f), tx = js::Float(stJson, "retouchTexture", 0.65f);
+            float sh = js::Float(stJson, "retouchShine", 0.35f), ue = js::Float(stJson, "retouchUnderEye", 0.25f);
+            float ec = js::Float(stJson, "retouchEye", 0.35f), tt = js::Float(stJson, "retouchTeeth", 0.25f);
+            float gl = js::Float(stJson, "retouchGlow", 0.0f), wm = js::Float(stJson, "retouchWarmth", 0.0f);
+            if (CleanSliderFloat("Skin Smooth", &rs, 0, 1, "%.2f", uiScale)) sendSet("retouchSmooth", std::to_string(rs));
+            if (CleanSliderFloat("Pore Texture", &tx, 0, 1, "%.2f", uiScale)) sendSet("retouchTexture", std::to_string(tx));
+            if (CleanSliderFloat("Shine Control", &sh, 0, 1, "%.2f", uiScale)) sendSet("retouchShine", std::to_string(sh));
+            if (CleanSliderFloat("Under-Eye Lift", &ue, 0, 1, "%.2f", uiScale)) sendSet("retouchUnderEye", std::to_string(ue));
+            if (CleanSliderFloat("Eye Clarity", &ec, 0, 1, "%.2f", uiScale)) sendSet("retouchEye", std::to_string(ec));
+            if (CleanSliderFloat("Teeth Brighten", &tt, 0, 1, "%.2f", uiScale)) sendSet("retouchTeeth", std::to_string(tt));
+            if (CleanSliderFloat("Soft-Skin Glow", &gl, 0, 1, "%.2f", uiScale)) sendSet("retouchGlow", std::to_string(gl));
+            if (CleanSliderFloat("Skin Warmth", &wm, -1, 1, "%+.2f", uiScale)) sendSet("retouchWarmth", std::to_string(wm));
+            ImGui::TextDisabled("Async Vision copy + 1/4-res blur tuned for smooth 4K60.");
+        }
+
+        DrawSectionHeading("Background Replacement & Blur", u.fonts);
+        static const char* bgs[] = {"Off", "Blur", "Replace", "Green key", "Blue key"};
+        std::string curBg = js::Raw(stJson, "bg");
+        int bgIdx = 0; for (int i = 0; i < 5; ++i) if (curBg == bgs[i]) bgIdx = i;
+        if (ImGui::Combo("Background", &bgIdx, bgs, 5)) sendSet("bg", std::string("\"") + bgs[bgIdx] + "\"");
+        if (bgIdx == 1) {
+            float bl = js::Float(stJson, "blur", 18);
+            if (ImGui::SliderFloat("Blur radius", &bl, 4, 50)) sendSet("blur", std::to_string(bl));
+        }
+        ImGui::EndDisabled();
+    }
+
+    // ===================== 4. AUDIO & MIC =====================
+    else if (u.activeTab == 3) {
         DrawSectionHeading("iPhone Microphone", u.fonts);
         ImGui::BeginDisabled(!linked);
         bool aEn = js::Bool(stJson, "audioEnabled", true);
@@ -734,8 +759,56 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         if (ImGui::Button("Refresh Audio Devices") && u.onAudioRefresh) u.onAudioRefresh();
     }
 
-    // ===================== 4. SCENES & OVERLAYS =====================
-    else if (u.activeTab == 3 && u.scene) {
+    // ===================== 5. SCENES, OVERLAYS & PRESETS =====================
+    else if (u.activeTab == 4 && u.scene) {
+        DrawSectionHeading("Factory Studio Presets", u.fonts);
+        auto applyBatch = [&](const std::vector<std::pair<const char*, const char*>>& kvs) {
+            for (auto& kv : kvs) sendSet(kv.first, kv.second);
+        };
+        ImGui::BeginDisabled(!linked);
+        if (ImGui::Button("Back 4K30 Cinematic f/2.0 (Default)", ImVec2(-1, 32.0f * uiScale)))
+            applyBatch({{"lowestLatency","false"},{"lens","\"Main\""},{"mode","\"3840x2160\""},{"fps","30"},{"cinematic","true"},{"aperture","2.0"},{"colorProfile","\"srgb\""},{"rawPass","false"}});
+        if (ImGui::Button("Lowest Latency Call", ImVec2(-1, 32.0f * uiScale)))
+            applyBatch({{"lowestLatency","true"},{"colorProfile","\"srgb\""},{"stab","0"},{"crop","0"},{"cinematic","false"},{"retouch","false"}});
+        if (ImGui::Button("Standard HDR (Video HDR, non-Log)", ImVec2(-1, 32.0f * uiScale)))
+            applyBatch({{"lowestLatency","false"},{"colorProfile","\"hdr\""},{"rawPass","false"}});
+        if (ImGui::Button("Apple Log 2 Raw (Resolve)", ImVec2(-1, 32.0f * uiScale)))
+            applyBatch({{"lowestLatency","false"},{"cinematic","false"},{"colorProfile","\"log2\""},{"rawPass","true"},{"codec","\"HEVC\""}});
+        if (ImGui::Button("Portrait Retouch Studio", ImVec2(-1, 32.0f * uiScale)))
+            applyBatch({{"lowestLatency","false"},{"rawPass","false"},{"retouch","true"},{"retouchSmooth","0.45"},{"retouchTexture","0.7"},{"retouchEye","0.35"}});
+        if (ImGui::Button("9:16 Tall Creator", ImVec2(-1, 32.0f * uiScale)))
+            applyBatch({{"lens","\"Front\""},{"crop","1"},{"angle","0"},{"cinematic","false"}});
+        if (ImGui::Button("Reset All Defaults", ImVec2(-1, 32.0f * uiScale))) sendRaw("{\"cmd\":\"reset\"}");
+        ImGui::EndDisabled();
+
+        if (u.presets && u.presetName) {
+            DrawSectionHeading("Saved User Presets", u.fonts);
+            ImGui::InputText("Preset Name", u.presetName, u.presetNameSize);
+            if (ImGui::Button("Save Current State", ImVec2(-1, 32.0f * uiScale)) && linked) {
+                u.presets->push_back({ u.presetName, stJson });
+                if (u.onSavePresets) u.onSavePresets();
+            }
+            int delP = -1;
+            for (int i = 0; i < (int)u.presets->size(); ++i) {
+                ImGui::PushID(i);
+                if (ImGui::Button((*u.presets)[i].name.c_str(), ImVec2(-64.0f * uiScale, 30.0f * uiScale)) && linked) {
+                    const auto& j = (*u.presets)[i].json;
+                    for (const char* k : {"colorProfile","rawPass","lens","cinematic","crop","angle","mirror","stab","zoom","ev","retouch","retouchSmooth","retouchTexture","bright","contrast","sat","sharp"}) {
+                        std::string v = js::Raw(j, k);
+                        if (v.empty()) continue;
+                        bool isStr = (std::string(k) == "colorProfile" || std::string(k) == "lens");
+                        sendSet(k, isStr ? ("\"" + v + "\"") : v);
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Del", ImVec2(54.0f * uiScale, 30.0f * uiScale))) delP = i;
+                ImGui::PopID();
+            }
+            if (delP >= 0) {
+                u.presets->erase(u.presets->begin() + delP);
+                if (u.onSavePresets) u.onSavePresets();
+            }
+        }
         DrawSectionHeading("Privacy & Picture-in-Picture", u.fonts);
         ImGui::Checkbox("Privacy Screen Card", &u.scene->privacyCard);
         if (u.scene->privacyCard) {
@@ -796,8 +869,8 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         if (removeIdx >= 0) u.scene->overlays.erase(u.scene->overlays.begin() + removeIdx);
     }
 
-    // ===================== 5. SCOPES & GUIDES =====================
-    else if (u.activeTab == 4 && u.scopes && u.scopeData) {
+    // ===================== 6. SCOPES & GUIDES =====================
+    else if (u.activeTab == 5 && u.scopes && u.scopeData) {
         DrawSectionHeading("Monitoring Scopes", u.fonts);
         ImGui::Checkbox("RGB + Luma Histogram", &u.scopes->showHistogram);
         ImGui::Checkbox("Waveform Monitor (IRE)", &u.scopes->showWaveform);
@@ -830,8 +903,8 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         if (ImGui::Combo("Anamorphic De-squeeze", &dsIdx, dsNames, 5)) u.scopes->desqueeze = dsVals[dsIdx];
     }
 
-    // ===================== 6. RECORD, STREAM & CONNECT =====================
-    else if (u.activeTab == 5) {
+    // ===================== 7. RECORD, STREAM & CONNECT =====================
+    else if (u.activeTab == 6) {
         DrawSectionHeading("Local PC Recording (MP4)", u.fonts);
         if (!u.recording) {
             if (ImGui::Button("Start PC Recording", ImVec2(-1, 38.0f * uiScale)) && u.onToggleRecord) u.onToggleRecord(true);
@@ -870,58 +943,6 @@ inline void DrawInspectorBody(StudioUIContext& u, float uiScale) {
         }
 
         DrawDiagnosticsPanel(u, uiScale);
-    }
-
-    // ===================== 7. PRESETS =====================
-    else if (u.activeTab == 6) {
-        DrawSectionHeading("Factory Studio Presets", u.fonts);
-        auto applyBatch = [&](const std::vector<std::pair<const char*, const char*>>& kvs) {
-            for (auto& kv : kvs) sendSet(kv.first, kv.second);
-        };
-        ImGui::BeginDisabled(!linked);
-        if (ImGui::Button("Lowest Latency Call", ImVec2(-1, 34.0f * uiScale)))
-            applyBatch({{"lowestLatency","true"},{"colorProfile","\"srgb\""},{"stab","0"},{"crop","0"},{"cinematic","false"},{"retouch","false"}});
-        if (ImGui::Button("Standard HDR (Video HDR, non-Log)", ImVec2(-1, 34.0f * uiScale)))
-            applyBatch({{"lowestLatency","false"},{"colorProfile","\"hdr\""},{"rawPass","false"}});
-        if (ImGui::Button("Cinematic f/2.0 Look", ImVec2(-1, 34.0f * uiScale)))
-            applyBatch({{"lowestLatency","false"},{"cinematic","true"},{"aperture","2.0"},{"colorProfile","\"srgb\""},{"rawPass","false"}});
-        if (ImGui::Button("Apple Log 2 Raw (Resolve)", ImVec2(-1, 34.0f * uiScale)))
-            applyBatch({{"lowestLatency","false"},{"cinematic","false"},{"colorProfile","\"log2\""},{"rawPass","true"},{"codec","\"HEVC\""}});
-        if (ImGui::Button("Portrait Retouch Studio", ImVec2(-1, 34.0f * uiScale)))
-            applyBatch({{"lowestLatency","false"},{"rawPass","false"},{"retouch","true"},{"retouchSmooth","0.45"},{"retouchTexture","0.7"},{"retouchEye","0.35"}});
-        if (ImGui::Button("9:16 Vertical Creator", ImVec2(-1, 34.0f * uiScale)))
-            applyBatch({{"lens","\"Front\""},{"crop","1"},{"angle","0"},{"cinematic","false"}});
-        if (ImGui::Button("Reset All Defaults", ImVec2(-1, 34.0f * uiScale))) sendRaw("{\"cmd\":\"reset\"}");
-        ImGui::EndDisabled();
-
-        if (u.presets && u.presetName) {
-            DrawSectionHeading("Saved User Presets", u.fonts);
-            ImGui::InputText("Preset Name", u.presetName, u.presetNameSize);
-            if (ImGui::Button("Save Current State", ImVec2(-1, 34.0f * uiScale)) && linked) {
-                u.presets->push_back({ u.presetName, stJson });
-                if (u.onSavePresets) u.onSavePresets();
-            }
-            int delP = -1;
-            for (int i = 0; i < (int)u.presets->size(); ++i) {
-                ImGui::PushID(i);
-                if (ImGui::Button((*u.presets)[i].name.c_str(), ImVec2(-64.0f * uiScale, 32.0f * uiScale)) && linked) {
-                    const auto& j = (*u.presets)[i].json;
-                    for (const char* k : {"colorProfile","rawPass","lens","cinematic","crop","angle","mirror","stab","zoom","ev","retouch","retouchSmooth","retouchTexture","bright","contrast","sat","sharp"}) {
-                        std::string v = js::Raw(j, k);
-                        if (v.empty()) continue;
-                        bool isStr = (std::string(k) == "colorProfile" || std::string(k) == "lens");
-                        sendSet(k, isStr ? ("\"" + v + "\"") : v);
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Del", ImVec2(54.0f * uiScale, 32.0f * uiScale))) delP = i;
-                ImGui::PopID();
-            }
-            if (delP >= 0) {
-                u.presets->erase(u.presets->begin() + delP);
-                if (u.onSavePresets) u.onSavePresets();
-            }
-        }
     }
 
     ImGui::PopItemWidth();
@@ -1007,7 +1028,9 @@ inline void RenderStudioUI(StudioUIContext& u) {
         (void)curX;
 
         ImGui::SetCursorPos(ImVec2(std::max(10.0f, availBeforeRight), (topH - btnH) * 0.5f));
-        bool r709On = u.scene && u.scene->color.toneMapLog;
+        bool tbPhoneTM = js::Bool(u.stateJson, "toneMappedOnPhone", false);
+        bool r709On = !tbPhoneTM && u.scene && u.scene->color.toneMapLog;
+        ImGui::BeginDisabled(tbPhoneTM);
         if (icons::IconButton("tb_709", icons::Kind::Color, showFullLabels ? "709" : "",
                               uiScale, ImVec2(w709, btnH), r709On, ImVec4(0.16f, 0.52f, 0.42f, 1.0f)) && u.scene) {
             u.scene->color.toneMapLog = !r709On;
@@ -1017,7 +1040,11 @@ inline void RenderStudioUI(StudioUIContext& u) {
                 if (u.onSaveSettings) u.onSaveSettings();
             }
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One-Click HDR / HLG / Apple Log -> Rec.709 (Preview + Virtual Cam + Record)");
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip(tbPhoneTM
+                ? "iPhone is already converting HDR/Log -> Rec.709 (PC double-conversion skipped)"
+                : "One-Click HDR / HLG / Apple Log -> Rec.709 (Preview + Virtual Cam + Record)");
 
         ImGui::SameLine(0.0f, gap);
         if (icons::IconButton("tb_snap", icons::Kind::Snap, showFullLabels ? "Snap" : "", uiScale, ImVec2(wSnap, btnH)) && u.onSnapshot) {
