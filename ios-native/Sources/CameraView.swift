@@ -119,6 +119,23 @@ struct CameraView: View {
             Spacer()
 
             Button {
+                camera.rawCaptureEnabled.toggle()
+            } label: {
+                Text("RAW")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundStyle(camera.rawCaptureEnabled ? .black : .white)
+                    .frame(width: 42, height: 42)
+                    .background(
+                        camera.rawCaptureEnabled ? Color.yellow : Color.black.opacity(0.35),
+                        in: Circle()
+                    )
+            }
+            .disabled(!camera.rawCaptureSupported || camera.captureMode.recordsVideo || camera.captureMode == .portrait)
+            .opacity((!camera.rawCaptureSupported || camera.captureMode.recordsVideo || camera.captureMode == .portrait) ? 0.35 : 1)
+            .accessibilityLabel(camera.rawCaptureEnabled ? "RAW capture on" : "RAW capture off")
+
+            Button {
                 gridEnabled.toggle()
             } label: {
                 Image(systemName: gridEnabled ? "square.grid.3x3.fill" : "square.grid.3x3")
