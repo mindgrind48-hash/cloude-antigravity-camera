@@ -40,3 +40,16 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind48hash.gemcamera.tests
+
+schemes:
+  GemCameraNative:
+    build:
+      targets:
+        GemCameraNative: all
+    test:
+      targets:
+        - GemCameraNativeTests
+    run:
+      config: Debug
+    archive:
+      config: Release
