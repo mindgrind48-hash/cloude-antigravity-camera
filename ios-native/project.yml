@@ -1,0 +1,42 @@
+name: GemCameraNative
+options:
+  bundleIdPrefix: com.mindgrind48hash
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    GENERATE_INFOPLIST_FILE: "YES"
+    INFOPLIST_KEY_CFBundleDisplayName: "Gem Camera"
+    INFOPLIST_KEY_NSCameraUsageDescription: "Gem Camera needs camera access to take photos and record video."
+    INFOPLIST_KEY_NSMicrophoneUsageDescription: "Gem Camera needs microphone access to record video with sound."
+    INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Gem Camera saves your photos and videos to your photo library."
+    INFOPLIST_KEY_UIUserInterfaceStyle: "Dark"
+    INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+
+targets:
+  GemCameraNative:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind48hash.gemcamera
+        PRODUCT_NAME: "Gem Camera"
+        SWIFT_EMIT_LOC_STRINGS: "YES"
+
+  GemCameraNativeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: GemCameraNative
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind48hash.gemcamera.tests
