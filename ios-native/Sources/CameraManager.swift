@@ -307,6 +307,9 @@ final class CameraManager: NSObject, ObservableObject {
                 self.simulatedApertureRange = range
                 self.simulatedAperture = aperture
                 self.captureMode = selectedMode
+                if selectedMode.recordsVideo || selectedMode == .portrait {
+                    self.rawCaptureEnabled = false
+                }
                 if mode == .cinematic && selectedMode != .cinematic {
                     self.errorMessage = "Cinematic capture is not supported by the active camera."
                 }
@@ -344,9 +347,14 @@ final class CameraManager: NSObject, ObservableObject {
         guard isReady, !isRecording else { return }
         let rawType = rawCaptureEnabled
             ? (photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
-                photoOutput.isAppleProRAWPixelFormat($0)
+                AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
             }) ?? photoOutput.availableRawPhotoPixelFormatTypes.first)
             : nil
+
+        if rawCaptureEnabled && rawType == nil {
+            errorMessage = "RAW capture is not available for the active camera."
+            return
+        }
 
         let settings: AVCapturePhotoSettings
         if let rawType {
