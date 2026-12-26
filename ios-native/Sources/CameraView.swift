@@ -293,7 +293,7 @@ struct CameraView: View {
                         .stroke(Color.white.opacity(0.85), lineWidth: 3)
                         .frame(width: 68, height: 68)
 
-                    if camera.captureMode == .video {
+                    if camera.captureMode.recordsVideo {
                         RoundedRectangle(cornerRadius: camera.isRecording ? 5 : 20)
                             .fill(Color.red)
                             .frame(width: camera.isRecording ? 26 : 54,
@@ -321,7 +321,7 @@ struct CameraView: View {
                     .frame(width: 48, height: 48)
                     .background(Color.white.opacity(0.14), in: Circle())
             }
-            .disabled(!camera.isReady || camera.isRecording)
+            .disabled(!camera.isReady || camera.isRecording || camera.isCapturingPhoto)
             .accessibilityLabel("Switch camera")
         }
         .foregroundStyle(.white)
