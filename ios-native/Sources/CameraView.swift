@@ -56,6 +56,12 @@ struct CameraView: View {
 
                     Spacer(minLength: 12)
 
+                    if camera.captureMode == .cinematic {
+                        cinematicApertureControl
+                            .padding(.horizontal, 28)
+                            .padding(.bottom, 10)
+                    }
+
                     if showExposure {
                         exposureControl
                             .padding(.horizontal, 28)
@@ -145,6 +151,30 @@ struct CameraView: View {
         }
     }
 
+    private var cinematicApertureControl: some View {
+        VStack(spacing: 5) {
+            HStack {
+                Text("DEPTH")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .tracking(1.2)
+                Spacer()
+                Text(String(format: "f/%.1f", camera.simulatedAperture))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(camera.simulatedAperture) },
+                    set: { camera.setSimulatedAperture(Float($0)) }
+                ),
+                in: Double(camera.simulatedApertureRange.lowerBound)...Double(camera.simulatedApertureRange.upperBound),
+                step: 0.1
+            )
+            .tint(.yellow)
+        }
+        .foregroundStyle(.white)
+    }
+
     private var exposureControl: some View {
         VStack(spacing: 6) {
             HStack {
@@ -173,13 +203,15 @@ struct CameraView: View {
         HStack(spacing: 28) {
             ForEach(CameraCaptureMode.allCases) { mode in
                 Button {
-                    camera.captureMode = mode
+                    camera.selectCaptureMode(mode)
                 } label: {
                     Text(mode.rawValue)
                         .font(.system(size: 13, weight: camera.captureMode == mode ? .bold : .medium))
                         .tracking(1.1)
                         .foregroundStyle(camera.captureMode == mode ? .yellow : .white.opacity(0.72))
                 }
+                .disabled(mode == .cinematic && !camera.cinematicSupported)
+                .opacity(mode == .cinematic && !camera.cinematicSupported ? 0.35 : 1)
             }
         }
     }
@@ -205,7 +237,7 @@ struct CameraView: View {
             Spacer()
 
             Button {
-                if camera.captureMode == .photo {
+                if !camera.captureMode.recordsVideo {
                     camera.takePhoto()
                 } else {
                     camera.toggleRecording()
@@ -233,7 +265,7 @@ struct CameraView: View {
                 }
             }
             .disabled(!camera.isReady)
-            .accessibilityLabel(camera.captureMode == .photo ? "Take photo" :
+            .accessibilityLabel(!camera.captureMode.recordsVideo ? "Take photo" :
                                 (camera.isRecording ? "Stop recording" : "Start recording"))
 
             Spacer()
