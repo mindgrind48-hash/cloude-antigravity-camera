@@ -6,8 +6,11 @@ import UIKit
 enum CameraCaptureMode: String, CaseIterable, Identifiable {
     case photo = "PHOTO"
     case video = "VIDEO"
+    case cinematic = "CINEMATIC"
 
     var id: String { rawValue }
+    
+    var recordsVideo: Bool { self != .photo }
 }
 
 enum CameraFlashMode: String, CaseIterable {
@@ -41,6 +44,9 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var currentPosition: AVCaptureDevice.Position = .back
     @Published private(set) var availableZoomPresets: [Double] = [0.5, 1, 2, 4, 8]
     @Published private(set) var zoomFactor: Double = 1
+    @Published private(set) var cinematicSupported = false
+    @Published private(set) var simulatedApertureRange: ClosedRange<Float> = 2...16
+    @Published var simulatedAperture: Float = 2.8
     @Published private(set) var lastPhoto: UIImage?
     @Published var captureMode: CameraCaptureMode = .photo
     @Published var flashMode: CameraFlashMode = .auto
@@ -135,12 +141,26 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.addOutput(self.movieOutput)
             }
 
+            let cinematicCapability: (Bool, Float, Float, Float)
+            if #available(iOS 26.0, *), input.isCinematicVideoCaptureSupported {
+                let format = device.activeFormat
+                let minimum = format.minSimulatedAperture
+                let maximum = format.maxSimulatedAperture
+                let initial = min(max(format.defaultSimulatedAperture, minimum), maximum)
+                cinematicCapability = (minimum > 0 && maximum >= minimum, minimum, maximum, initial)
+            } else {
+                cinematicCapability = (false, 2, 16, 2.8)
+            }
+
             self.session.commitConfiguration()
             self.session.startRunning()
 
             DispatchQueue.main.async {
                 self.currentPosition = .back
                 self.isReady = true
+                self.cinematicSupported = cinematicCapability.0
+                self.simulatedApertureRange = cinematicCapability.1...cinematicCapability.2
+                self.simulatedAperture = cinematicCapability.3
                 self.refreshZoomPresets(for: device)
                 self.updateRotationCoordinator()
             }
@@ -181,14 +201,20 @@ final class CameraManager: NSObject, ObservableObject {
             \.videoRotationAngleForHorizonLevelPreview,
             options: [.new]
         ) { [weak self] coordinator, _ in
-            self?.applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            DispatchQueue.main.async {
+                self?.applyPreviewRotation(angle)
+            }
         }
 
         captureRotationObservation = coordinator.observe(
             \.videoRotationAngleForHorizonLevelCapture,
             options: [.new]
         ) { [weak self] coordinator, _ in
-            self?.applyCaptureRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
+            let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+            DispatchQueue.main.async {
+                self?.applyCaptureRotation(angle)
+            }
         }
     }
 
@@ -209,6 +235,86 @@ final class CameraManager: NSObject, ObservableObject {
         if let connection = movieOutput.connection(with: .video),
            connection.isVideoRotationAngleSupported(angle) {
             connection.videoRotationAngle = angle
+        }
+    }
+
+    /// Selects a real capture pipeline mode. Cinematic is exposed only when
+    /// the active device input and format report native Cinematic support.
+    func selectCaptureMode(_ mode: CameraCaptureMode) {
+        guard !isRecording else { return }
+
+        sessionQueue.async { [weak self] in
+            guard let self, let input = self.videoInput else { return }
+
+            var selectedMode = mode
+            var isCinematicAvailable = false
+            var range: ClosedRange<Float> = self.simulatedApertureRange
+            var aperture = self.simulatedAperture
+
+            if #available(iOS 26.0, *) {
+                isCinematicAvailable = input.isCinematicVideoCaptureSupported
+                if mode == .cinematic && isCinematicAvailable {
+                    let format = self.activeDevice?.activeFormat
+                    let minimum = format?.minSimulatedAperture ?? 0
+                    let maximum = format?.maxSimulatedAperture ?? 0
+                    if minimum > 0 && maximum >= minimum {
+                        range = minimum...maximum
+                        aperture = min(max(aperture, minimum), maximum)
+                    } else {
+                        isCinematicAvailable = false
+                    }
+                }
+                if mode == .cinematic && !isCinematicAvailable {
+                    selectedMode = .video
+                }
+
+                self.session.beginConfiguration()
+                if isCinematicAvailable {
+                    input.isCinematicVideoCaptureEnabled = selectedMode == .cinematic
+                    if selectedMode == .cinematic, range.lowerBound > 0 {
+                        input.simulatedAperture = aperture
+                    }
+                }
+                self.session.commitConfiguration()
+            } else if mode == .cinematic {
+                selectedMode = .video
+            }
+
+            DispatchQueue.main.async {
+                self.cinematicSupported = isCinematicAvailable
+                self.simulatedApertureRange = range
+                self.simulatedAperture = aperture
+                self.captureMode = selectedMode
+                if mode == .cinematic && selectedMode != .cinematic {
+                    self.errorMessage = "Cinematic capture is not supported by the active camera."
+                }
+            }
+        }
+    }
+
+    /// Cinematic's simulated aperture is a native capture-input setting.
+    /// AVFoundation requires it to be set before the movie recording begins.
+    func setSimulatedAperture(_ value: Float) {
+        guard !isRecording else { return }
+        sessionQueue.async { [weak self] in
+            guard let self,
+                  let input = self.videoInput,
+                  let device = self.activeDevice else { return }
+
+            guard #available(iOS 26.0, *),
+                  input.isCinematicVideoCaptureEnabled else { return }
+
+            let format = device.activeFormat
+            let minimum = format.minSimulatedAperture
+            let maximum = format.maxSimulatedAperture
+            guard minimum > 0, maximum >= minimum else { return }
+
+            let adjusted = min(max(value, minimum), maximum)
+            input.simulatedAperture = adjusted
+
+            DispatchQueue.main.async {
+                self.simulatedAperture = adjusted
+            }
         }
     }
 
@@ -233,6 +339,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     func toggleRecording() {
         guard isReady else { return }
+        let captureAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if self.movieOutput.isRecording {
@@ -240,12 +347,10 @@ final class CameraManager: NSObject, ObservableObject {
             } else {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("GemCamera-\(UUID().uuidString).mov")
-                if let coordinator = self.rotationCoordinator {
-                    let angle = coordinator.videoRotationAngleForHorizonLevelCapture
-                    if let connection = self.movieOutput.connection(with: .video),
-                       connection.isVideoRotationAngleSupported(angle) {
-                        connection.videoRotationAngle = angle
-                    }
+                if let angle = captureAngle,
+                   let connection = self.movieOutput.connection(with: .video),
+                   connection.isVideoRotationAngleSupported(angle) {
+                    connection.videoRotationAngle = angle
                 }
                 self.movieOutput.startRecording(to: url, recordingDelegate: self)
             }
@@ -256,9 +361,27 @@ final class CameraManager: NSObject, ObservableObject {
         guard isReady, !isRecording else { return }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            let newPosition: AVCaptureDevice.Position = self.currentPosition == .back ? .front : .back
+            let currentPosition = self.activeDevice?.position ?? .back
+            let newPosition: AVCaptureDevice.Position = currentPosition == .back ? .front : .back
             guard let newDevice = self.makeCamera(position: newPosition),
                   let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
+
+            var keepCinematic = false
+            if #available(iOS 26.0, *) {
+                keepCinematic = self.captureMode == .cinematic && newInput.isCinematicVideoCaptureSupported
+                if keepCinematic {
+                    newInput.isCinematicVideoCaptureEnabled = true
+                    let format = newDevice.activeFormat
+                    let minimum = format.minSimulatedAperture
+                    let maximum = format.maxSimulatedAperture
+                    if minimum > 0 && maximum >= minimum {
+                        newInput.simulatedAperture = min(max(self.simulatedAperture, minimum), maximum)
+                    } else {
+                        keepCinematic = false
+                        newInput.isCinematicVideoCaptureEnabled = false
+                    }
+                }
+            }
 
             self.session.beginConfiguration()
             if let oldInput = self.videoInput {
@@ -278,9 +401,29 @@ final class CameraManager: NSObject, ObservableObject {
             self.activeDevice = newDevice
             self.session.commitConfiguration()
 
+            var apertureRange: ClosedRange<Float> = 2...16
+            var aperture: Float = 2.8
+            var cinematicAvailable = false
+            if #available(iOS 26.0, *), newInput.isCinematicVideoCaptureSupported {
+                let format = newDevice.activeFormat
+                let minimum = format.minSimulatedAperture
+                let maximum = format.maxSimulatedAperture
+                if minimum > 0 && maximum >= minimum {
+                    apertureRange = minimum...maximum
+                    aperture = min(max(self.simulatedAperture, minimum), maximum)
+                    cinematicAvailable = true
+                }
+            }
+
             DispatchQueue.main.async {
                 self.currentPosition = newPosition
                 self.zoomFactor = 1
+                self.cinematicSupported = cinematicAvailable
+                self.simulatedApertureRange = apertureRange
+                self.simulatedAperture = aperture
+                if self.captureMode == .cinematic && !keepCinematic {
+                    self.captureMode = .video
+                }
                 self.refreshZoomPresets(for: newDevice)
                 self.updateRotationCoordinator()
             }
