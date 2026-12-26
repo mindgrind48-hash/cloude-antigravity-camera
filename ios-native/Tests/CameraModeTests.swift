@@ -8,6 +8,12 @@ final class CameraModeTests: XCTestCase {
         XCTAssertEqual(Set(CameraCaptureMode.allCases.map(\.rawValue)).count, 2)
     }
 
+    func testVideoModesRecordVideo() {
+        XCTAssertFalse(CameraCaptureMode.photo.recordsVideo)
+        XCTAssertTrue(CameraCaptureMode.video.recordsVideo)
+        XCTAssertTrue(CameraCaptureMode.cinematic.recordsVideo)
+    }
+
     func testFlashCycle() {
         XCTAssertEqual(CameraFlashMode.off.next, .auto)
         XCTAssertEqual(CameraFlashMode.auto.next, .on)
