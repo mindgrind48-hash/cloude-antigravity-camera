@@ -2,6 +2,10 @@ name: Windows build
 
 on:
   push:
+    branches: ['main', 'fix/cloudecam-studio-preview-hdr-cinematic']
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    branches: ['main']
     paths: ['windows/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 
@@ -36,6 +40,15 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      - name: Run Regression Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Render UI Verification Screenshots (D3D11 WARP)
+        shell: pwsh
+        run: |
+          & ./build/Release/cloudecam_ui_shot.exe
+          Get-ChildItem shots/*.png | Select-Object Name, Length
+
       - name: Package
         shell: pwsh
         run: |
@@ -43,17 +56,20 @@ jobs:
           Copy-Item build/Release/CloudeCam.exe dist/
           Copy-Item build/Release/cloudecam_vcam.dll dist/
           Compress-Archive -Path dist/* -DestinationPath CloudeCam-windows.zip -Force
+          Get-Item CloudeCam-windows.zip | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v7
         with:
           name: CloudeCam-windows
-          path: |
-            CloudeCam-windows.zip
-            dist/CloudeCam.exe
-            dist/cloudecam_vcam.dll
+          path: CloudeCam-windows.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CloudeCam-ui-screenshots
+          path: shots/*.png
 
       - name: Publish to the 'latest' release
-        if: github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

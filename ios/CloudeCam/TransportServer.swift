@@ -2,7 +2,9 @@ import Foundation
 import Network
 import UIKit
 
-/// TCP server on port 5586 + Bonjour advertisement. One PC connection at a time.
+/// Single TCP server on fixed port 5586 + Bonjour advertisement (_cloudecam._tcp).
+/// Uses a SINGLE fixed-port listener with allowLocalEndpointReuse so reopening after a crash
+/// immediately reconnects without stale random Bonjour ports or TIME_WAIT blocks.
 final class TransportServer {
     static let portNumber: UInt16 = 5586
 
@@ -24,18 +26,17 @@ final class TransportServer {
 
     var isConnected: Bool { stateLock.lock(); defer { stateLock.unlock() }; return connection != nil }
 
-    private var plainListener: NWListener?
-    private var bonjourListener: NWListener?
+    private var listener: NWListener?
     private var monitor: NWPathMonitor?
     private var started = false
 
     func start() {
         queue.async {
             self.started = true
-            self.startListeners()
+            self.startListener()
             let m = NWPathMonitor()
             m.pathUpdateHandler = { [weak self] _ in
-                self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.ensureListeners() }
+                self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.ensureListener() }
             }
             m.start(queue: self.queue)
             self.monitor = m
@@ -45,39 +46,42 @@ final class TransportServer {
     private func tcpParams() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        return NWParameters(tls: nil, tcp: tcp)
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 2
+        tcp.keepaliveInterval = 1
+        tcp.keepaliveCount = 3
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.allowLocalEndpointReuse = true
+        return params
     }
 
-    private func startListeners() {
-        if plainListener == nil, let port = NWEndpoint.Port(rawValue: Self.portNumber),
-           let l = try? NWListener(using: tcpParams(), on: port) {
-            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-            l.stateUpdateHandler = { [weak self, weak l] state in
-                if case .failed = state {
-                    l?.cancel()
-                    self?.queue.asyncAfter(deadline: .now() + 1) { self?.plainListener = nil; self?.ensureListeners() }
+    private func startListener() {
+        guard listener == nil, let port = NWEndpoint.Port(rawValue: Self.portNumber),
+              let l = try? NWListener(using: tcpParams(), on: port) else { return }
+        // Advertise Bonjour on the SAME fixed port 5586 so Windows never caches a dead random port!
+        l.service = NWListener.Service(name: UIDevice.current.name, type: "_cloudecam._tcp")
+        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        l.stateUpdateHandler = { [weak self, weak l] state in
+            switch state {
+            case .failed:
+                l?.cancel()
+                self?.queue.asyncAfter(deadline: .now() + 0.8) {
+                    if self?.listener === l { self?.listener = nil }
+                    self?.ensureListener()
                 }
+            case .cancelled:
+                if self?.listener === l { self?.listener = nil }
+            default:
+                break
             }
-            l.start(queue: queue)
-            plainListener = l
         }
-        if bonjourListener == nil, let l = try? NWListener(using: tcpParams()) {
-            l.service = NWListener.Service(name: UIDevice.current.name, type: "_cloudecam._tcp")
-            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-            l.stateUpdateHandler = { [weak self, weak l] state in
-                if case .failed = state {
-                    l?.cancel()
-                    self?.queue.asyncAfter(deadline: .now() + 1) { self?.bonjourListener = nil; self?.ensureListeners() }
-                }
-            }
-            l.start(queue: queue)
-            bonjourListener = l
-        }
+        l.start(queue: queue)
+        listener = l
     }
 
-    private func ensureListeners() {
+    private func ensureListener() {
         guard started else { return }
-        startListeners()
+        startListener()
     }
 
     func stop() {
@@ -90,8 +94,7 @@ final class TransportServer {
         queue.async {
             self.started = false
             self.monitor?.cancel(); self.monitor = nil
-            self.plainListener?.cancel(); self.plainListener = nil
-            self.bonjourListener?.cancel(); self.bonjourListener = nil
+            self.listener?.cancel(); self.listener = nil
         }
     }
 
@@ -106,6 +109,11 @@ final class TransportServer {
             guard let self, let c else { return }
             switch state {
             case .ready:
+                // Guard against stale replaced connection firing ready
+                self.stateLock.lock()
+                let isCurrent = (self.connection === c)
+                self.stateLock.unlock()
+                guard isCurrent else { c.cancel(); return }
                 self.onConnect?()
                 self.receiveHeader(c)
             case .failed, .cancelled:
@@ -160,13 +168,14 @@ final class TransportServer {
         pendingBytes += packet.count
         stateLock.unlock()
         let n = packet.count
-        c.send(content: packet, completion: .contentProcessed { [weak self, weak c] _ in
+        c.send(content: packet, completion: .contentProcessed { [weak self, weak c] err in
             guard let self, let c else { return }
             self.stateLock.lock()
             if self.connection === c {
                 self.pendingBytes = max(0, self.pendingBytes - n)
             }
             self.stateLock.unlock()
+            if err != nil { self.drop(c) }
         })
         return true
     }

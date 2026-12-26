@@ -84,8 +84,10 @@ final class Receiver: ObservableObject {
                 let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] ?? [:]
                 let codec = json["codec"] as? String ?? "h264"
                 let w = json["width"] as? Int ?? 0, h = json["height"] as? Int ?? 0, fps = json["fps"] as? Int ?? 0
+                let bits = json["bitDepth"] as? Int ?? 8
+                let cp = json["colorProfile"] as? String ?? "srgb"
                 pipeline.reset(hevc: codec == "hevc")
-                DispatchQueue.main.async { self.streamInfo = "\(codec.uppercased()) \(w)x\(h)@\(fps) via \(via)" }
+                DispatchQueue.main.async { self.streamInfo = "\(codec.uppercased()) \(bits)-bit (\(cp)) \(w)x\(h)@\(fps) via \(via)" }
                 sendControl(fd, "{\"cmd\":\"keyframe\"}")
             case 2: // VIDEO
                 guard payload.count > 8 else { continue }

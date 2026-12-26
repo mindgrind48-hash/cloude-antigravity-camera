@@ -31,7 +31,31 @@ enum Lens: String, CaseIterable, Identifiable {
         let found = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position).devices
         let ordered = types.compactMap { t in found.first { $0.deviceType == t } }
         if cinematic {
-            return ordered.first(where: { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }) ?? ordered.first
+            // Per Apple WWDC25 / iOS 26+ docs: iPhone 17 Pro Max's square-sensor Center Stage front camera
+            // is .builtInUltraWideCamera (95 deg FoV) with supportedDynamicAspectRatios. Prefer a
+            // Cinematic-capable device that ALSO supports dynamic aspect ratios first!
+            let cinDevices = ordered.filter { d in d.formats.contains { $0.isCinematicVideoCaptureSupported } }
+            if self == .front,
+               let sqCin = cinDevices.first(where: { d in
+                   d.deviceType == .builtInUltraWideCamera &&
+                   d.formats.contains { $0.isCinematicVideoCaptureSupported && !$0.supportedDynamicAspectRatios.isEmpty }
+               }) {
+                return sqCin
+            }
+            if let anyCinDyn = cinDevices.first(where: { d in
+                d.formats.contains { $0.isCinematicVideoCaptureSupported && !$0.supportedDynamicAspectRatios.isEmpty }
+            }) {
+                return anyCinDyn
+            }
+            return cinDevices.max { a, b in
+                let maxA = a.formats.filter(\.isCinematicVideoCaptureSupported).map {
+                    let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription); return Int(d.width) * Int(d.height)
+                }.max() ?? 0
+                let maxB = b.formats.filter(\.isCinematicVideoCaptureSupported).map {
+                    let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription); return Int(d.width) * Int(d.height)
+                }.max() ?? 0
+                return maxA < maxB
+            } ?? ordered.first
         }
         if self == .front {
             if let smart = ordered.first(where: { d in d.formats.contains { $0.isSmartFramingSupported && !$0.supportedDynamicAspectRatios.isEmpty } }) {
@@ -92,13 +116,19 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var _effectiveAngle: CGFloat = 90
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObs: NSKeyValueObservation?
+    private var sessionObserversInstalled = false
     /// 0 = Auto (Horizon via RotationCoordinator), 1 = 0°, 2 = 90°, 3 = 180°, 4 = 270°
     private var rotationMode = 0
     private var lowLightWanted = true
     private var colorProfileWanted: ColorProfile = .srgb
+    private var activeColorProfile: ColorProfile = .srgb
     private var rawPassthroughWanted = false
     private var lowestLatencyWanted = false
     private var centerStageWanted = false
+    private var _active10Bit = false
+    private var _standardHDRActive = false
+    private var _activeHdrUsesP3 = false
+    private var _lastColorFallbackNote = ""
     private var lockExposureWanted = false, lockFocusWanted = false
     private var manualExposureWanted = false, manualFocusWanted = false
     private var torchLevel: Float = 0
@@ -109,9 +139,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var isRecordingLocal = false
     private var localRecordURL: URL?
 
-    static let cropNames = ["16:9", "9:16", "1:1", "4:3", "3:4"]
+    // Fixed orientation-honest labels matching Windows studio_ui.h 1:1.
+    // Index 0 ("16:9 Wide") guarantees w > h; Index 1 ("9:16 Tall") guarantees h > w.
+    static let cropNames = ["16:9 Wide", "9:16 Tall", "1:1 Square", "4:3 Wide", "3:4 Tall"]
     static let cropAspects: [Double] = [16.0 / 9.0, 9.0 / 16.0, 1.0, 4.0 / 3.0, 3.0 / 4.0]
     static let cropRatios: [AVCaptureDevice.AspectRatio] = [.ratio16x9, .ratio9x16, .ratio1x1, .ratio4x3, .ratio3x4]
+    static let swappedRatios: [AVCaptureDevice.AspectRatio] = [.ratio9x16, .ratio16x9, .ratio1x1, .ratio3x4, .ratio4x3]
 
     var device: AVCaptureDevice? { stateLock.lock(); defer { stateLock.unlock() }; return _device }
     private var baseZoom: CGFloat {
@@ -138,21 +171,87 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
     private var cinematicOn: Bool { input?.isCinematicVideoCaptureEnabled ?? false }
     var hdrActive: Bool {
-        guard let d = device else { return false }
-        return d.isVideoHDREnabled || d.activeColorSpace == .HLG_BT2020
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _standardHDRActive || activeColorProfile == .hlg
     }
+    var standardHDRActive: Bool { stateLock.lock(); defer { stateLock.unlock() }; return _standardHDRActive }
+    var activeHdrUsesP3: Bool { stateLock.lock(); defer { stateLock.unlock() }; return _activeHdrUsesP3 }
     var lowLightActive: Bool { device?.isLowLightBoostEnabled ?? false }
+
+    func cinematicSupported(for lens: Lens) -> Bool {
+        guard let d = lens.device(cinematic: true) else { return false }
+        return d.formats.contains { $0.isCinematicVideoCaptureSupported }
+    }
+
+    /// Computes genuinely compatible color profiles across the lens.
+    /// Shows Apple Log / Log 2 / HLG / Standard HDR whenever ANY usable format on the lens supports it
+    /// (so Apple Log isn't hidden just because 1080p SDR was the initial mode!) and auto-switches on select.
+    func colorCapabilities(lens: Lens, mode: VideoMode, fps: Int, cinematic: Bool, lowestLatency: Bool) -> (profiles: [ColorProfile], notes: [String: String]) {
+        guard let d = lens.device(cinematic: cinematic) else {
+            return ([.srgb], ["hdr": "Camera unavailable.", "hlg": "Camera unavailable.", "log": "Camera unavailable.", "log2": "Camera unavailable."])
+        }
+        let matching = d.formats.filter { f in
+            let sz = Self.effectiveSize(f)
+            let sizeOk = (sz.0 == mode.width && sz.1 == mode.height) || (cinematic && f.isCinematicVideoCaptureSupported)
+            return sizeOk
+                && Self.usable(f, cinematic: cinematic)
+                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) - 0.1 }
+                && (!cinematic || f.isCinematicVideoCaptureSupported)
+        }
+        let curPool = matching.isEmpty ? d.formats : matching
+        let curSpaces = Set(curPool.flatMap { $0.supportedColorSpaces })
+        let curVideoHDR = curPool.contains { $0.isVideoHDRSupported && ($0.supportedColorSpaces.contains(.sRGB) || $0.supportedColorSpaces.contains(.P3_D65)) }
+
+        let allSpaces = Set(d.formats.flatMap { $0.supportedColorSpaces })
+        let lensHasVideoHDR = d.formats.contains { $0.isVideoHDRSupported && ($0.supportedColorSpaces.contains(.sRGB) || $0.supportedColorSpaces.contains(.P3_D65)) }
+        let ctx = "\(lens.rawValue) \(mode.label)@\(fps)\(cinematic ? " Cinematic" : "")"
+        return CaptureCapabilityRules.compatibleProfiles(
+            hasSRGB: curSpaces.contains(.sRGB) || curSpaces.isEmpty,
+            hasVideoHDR: curVideoHDR,
+            hasHLG: curSpaces.contains(.HLG_BT2020),
+            hasAppleLog: curSpaces.contains(.appleLog),
+            hasAppleLog2: curSpaces.contains(.appleLog2),
+            lensHasLog: allSpaces.contains(.appleLog),
+            lensHasLog2: allSpaces.contains(.appleLog2),
+            lensHasHLG: allSpaces.contains(.HLG_BT2020),
+            lensHasVideoHDR: lensHasVideoHDR,
+            lowestLatency: lowestLatency,
+            contextLabel: ctx
+        )
+    }
+
+    func colorSpaceDebugSummary(lens: Lens, cinematic: Bool) -> String {
+        guard let d = lens.device(cinematic: cinematic) else { return "no device" }
+        let spaces = Set(d.formats.flatMap { $0.supportedColorSpaces }).map { cs -> String in
+            switch cs {
+            case .sRGB: return "sRGB"
+            case .P3_D65: return "P3"
+            case .HLG_BT2020: return "HLG2020"
+            case .appleLog: return "AppleLog"
+            case .appleLog2: return "AppleLog2"
+            default: return "cs(\(cs.rawValue))"
+            }
+        }.sorted()
+        let logFmts = d.formats.filter { $0.supportedColorSpaces.contains(.appleLog) || $0.supportedColorSpaces.contains(.appleLog2) }.count
+        let cinFmts = d.formats.filter { $0.isCinematicVideoCaptureSupported }.count
+        return "\(d.localizedName): [\(spaces.joined(separator: ","))] logFmts=\(logFmts) cinFmts=\(cinFmts)"
+    }
+
     var availableColorProfiles: [String] {
         guard let d = device else { return [ColorProfile.srgb.rawValue] }
-        let spaces = Set(d.formats.flatMap { $0.supportedColorSpaces })
-        var list = [ColorProfile.srgb.rawValue]
-        if spaces.contains(.HLG_BT2020) {
-            list.append(ColorProfile.hlg.rawValue)
-            list.append(ColorProfile.dv.rawValue)
-        }
-        if spaces.contains(.appleLog) { list.append(ColorProfile.log.rawValue) }
-        if spaces.contains(.appleLog2) { list.append(ColorProfile.log2.rawValue) }
-        return list
+        let f = d.activeFormat
+        let spaces = Set(f.supportedColorSpaces)
+        let hasVideoHDR = f.isVideoHDRSupported && (spaces.contains(.sRGB) || spaces.contains(.P3_D65))
+        let res = CaptureCapabilityRules.compatibleProfiles(
+            hasSRGB: spaces.contains(.sRGB) || spaces.isEmpty,
+            hasVideoHDR: hasVideoHDR,
+            hasHLG: spaces.contains(.HLG_BT2020),
+            hasAppleLog: spaces.contains(.appleLog),
+            hasAppleLog2: spaces.contains(.appleLog2),
+            lowestLatency: lowestLatencyWanted,
+            contextLabel: currentLens.rawValue
+        )
+        return res.profiles.map(\.rawValue)
     }
 
     func requestAccess(_ done: @escaping (Bool) -> Void) {
@@ -166,6 +265,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var apertureDefault: Float?
         var activeColor: ColorProfile = .srgb
         var output10Bit = false
+        var standardHDRActive = false
+        var hdrUsesP3 = false
+        var colorFallbackNote = ""
         var diag = ""
     }
 
@@ -174,134 +276,359 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                    mirrored: Bool, completion: @escaping (Result) -> Void) {
         sessionQueue.async {
             func finish(_ r: Result) { DispatchQueue.main.async { completion(r) } }
-            self.colorProfileWanted = lowestLatency ? .srgb : colorProfile
+            let requestedProfile: ColorProfile = lowestLatency ? .srgb : colorProfile
+            self.colorProfileWanted = requestedProfile
             self.rawPassthroughWanted = rawPassthrough
             self.lowestLatencyWanted = lowestLatency
 
+            // Snapshot previous known-good configuration for transactional rollback.
+            let oldInput = self.input
+            let oldDevice = self._device
+            let oldLens = self.currentLens
+            let oldCinematic = oldInput?.isCinematicVideoCaptureEnabled ?? false
+            let oldFormat = oldDevice?.activeFormat
+            let oldColorSpace = oldDevice?.activeColorSpace
+            let oldMinDur = oldDevice?.activeVideoMinFrameDuration
+            let oldMaxDur = oldDevice?.activeVideoMaxFrameDuration
+            let oldVideoSettings = self.output.videoSettings
+            let oldActiveColor = self.activeColorProfile
+
+            func rollback(reason: String) {
+                var ignoreErr: NSError?
+                if let oldDev = oldDevice, oldDev.isConnected, let oldFmt = oldFormat {
+                    if (try? oldDev.lockForConfiguration()) != nil {
+                        _ = CloudeTryObjC({
+                            oldDev.activeFormat = oldFmt
+                            if let mn = oldMinDur, let mx = oldMaxDur,
+                               oldFmt.videoSupportedFrameRateRanges.contains(where: { $0.minFrameDuration <= mn && mx <= $0.maxFrameDuration }) {
+                                oldDev.activeVideoMinFrameDuration = mn
+                                oldDev.activeVideoMaxFrameDuration = mx
+                            }
+                            if let oldCS = oldColorSpace, oldFmt.supportedColorSpaces.contains(oldCS) {
+                                oldDev.activeColorSpace = oldCS
+                            }
+                            if oldFmt.isVideoHDRSupported && oldDev.activeColorSpace != .HLG_BT2020
+                                && oldDev.activeColorSpace != .appleLog && oldDev.activeColorSpace != .appleLog2 {
+                                oldDev.automaticallyAdjustsVideoHDREnabled = false
+                                oldDev.isVideoHDREnabled = false
+                            }
+                        }, &ignoreErr)
+                        oldDev.unlockForConfiguration()
+                    }
+                }
+                if let old = oldInput {
+                    self.input = old
+                    self.currentLens = oldLens
+                    self.stateLock.lock(); self._device = oldDevice; self.stateLock.unlock()
+                }
+                if let vs = oldVideoSettings {
+                    _ = CloudeTryObjC({ self.output.videoSettings = vs }, &ignoreErr)
+                }
+                self.activeColorProfile = oldActiveColor
+                self.runtimeNote = "Fallback: \(reason)"
+                if !self.session.isRunning {
+                    _ = CloudeTryObjC({ self.session.startRunning() }, &ignoreErr)
+                }
+            }
+
+            self.installSessionObserversIfNeeded()
+            if self.isRecordingLocal { self.movieOutput.stopRecording() }
+
             guard let dev = lens.device(cinematic: cinematic),
                   let newInput = try? AVCaptureDeviceInput(device: dev) else {
-                finish(Result(ok: false, cinematicActive: false)); return
-            }
-            let wasCinematic = self.input?.isCinematicVideoCaptureEnabled ?? false
-            let oldInput = self.input
-            if self.session.isRunning && (cinematic || wasCinematic) { self.session.stopRunning() }
-
-            self.session.beginConfiguration()
-            self.session.sessionPreset = .inputPriority
-            if let old = oldInput { self.session.removeInput(old) }
-            guard self.session.canAddInput(newInput) else {
-                if let old = oldInput, self.session.canAddInput(old) { self.session.addInput(old) }
-                self.session.commitConfiguration()
-                if !self.session.isRunning { self.session.startRunning() }
-                finish(Result(ok: false, cinematicActive: false)); return
-            }
-            self.session.addInput(newInput)
-            self.input = newInput
-            self.currentLens = lens
-            self.stateLock.lock(); self._device = dev; self.stateLock.unlock()
-
-            let want10Bit = !lowestLatency && rawPassthrough && self.colorProfileWanted.is10Bit
-            let pixFmt: OSType = want10Bit
-                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            self.output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixFmt]
-            if !self.session.outputs.contains(self.output) {
-                self.output.alwaysDiscardsLateVideoFrames = true
-                self.output.setSampleBufferDelegate(self, queue: self.frameQueue)
-                if self.session.canAddOutput(self.output) { self.session.addOutput(self.output) }
+                finish(Result(ok: false, cinematicActive: false, diag: "Camera device unavailable for \(lens.rawValue)")); return
             }
 
-            if lens == .front && (cinematic || !self.centerStageWanted) {
-                if dev.activeFormat.isCenterStageSupported || dev.formats.contains(where: { $0.isCenterStageSupported }) {
-                    AVCaptureDevice.centerStageControlMode = .app
-                    AVCaptureDevice.isCenterStageEnabled = false
-                }
+            // Pass targetRatio for BOTH standard and Cinematic formats so iPhone 17's square front sensor
+            // prefers a Cinematic format that natively exposes supportedDynamicAspectRatios!
+            let targetRatio: AVCaptureDevice.AspectRatio? = Self.ratio(for: self.cropIndex)
+            let caps = self.colorCapabilities(lens: lens, mode: mode, fps: fps, cinematic: cinematic, lowestLatency: lowestLatency)
+            let resolved = CaptureCapabilityRules.selectEffectiveProfile(wanted: requestedProfile, available: caps.profiles)
+            let targetProfile = resolved.effective
+            var fallbackNote = ""
+            if resolved.didFallback {
+                fallbackNote = caps.notes[requestedProfile.rawValue] ?? "\(requestedProfile.label) unavailable — using \(targetProfile.label)"
+            }
+            let targetCS = Self.targetColorSpace(for: targetProfile)
+
+            guard let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic,
+                                            preferColor: targetCS, preferVideoHDR: targetProfile == .hdr, ratio: targetRatio) else {
+                finish(Result(ok: false, cinematicActive: false,
+                              activeColor: oldActiveColor,
+                              diag: "\(lens.rawValue) has no format for \(mode.label)@\(fps)\(cinematic ? " Cinematic" : "")")); return
             }
 
-            let targetRatio = Self.ratio(for: self.cropIndex)
-            let targetCS = Self.targetColorSpace(for: self.colorProfileWanted)
-            var ok = false
+            if self.session.isRunning && (cinematic || oldCinematic) {
+                var stopErr: NSError?
+                _ = CloudeTryObjC({ self.session.stopRunning() }, &stopErr)
+            }
+
+            var cfgErr: NSError?
+            var fmtFailErr: NSError?
             var actualColor: ColorProfile = .srgb
-            if let fmt = Self.bestFormat(dev, mode: mode, fps: fps, cinematic: cinematic,
-                                         preferColor: targetCS, ratio: targetRatio) {
-                do {
-                    try dev.lockForConfiguration()
-                    dev.activeFormat = fmt
-                    let d = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-                    dev.activeVideoMinFrameDuration = d
-                    dev.activeVideoMaxFrameDuration = d
-                    if let targetCS, dev.activeFormat.supportedColorSpaces.contains(targetCS) {
-                        dev.activeColorSpace = targetCS
-                        actualColor = self.colorProfileWanted
-                    } else if dev.activeFormat.supportedColorSpaces.contains(.sRGB) {
-                        dev.activeColorSpace = .sRGB
-                        actualColor = .srgb
+            var stdHDRActive = false
+            var hdrUsesP3 = false
+            var actual10Bit = false
+            var cinematicRequestedOk = false
+
+            let cfgOk = CloudeTryObjC({
+                self.session.beginConfiguration()
+                self.session.sessionPreset = .inputPriority
+                // CRITICAL FIX: Stop AVCaptureSession from hijacking/resetting AVAudioSession underneath AVAudioEngine!
+                self.session.automaticallyConfiguresApplicationAudioSession = false
+                if let old = oldInput { self.session.removeInput(old) }
+                guard self.session.canAddInput(newInput) else {
+                    if let old = oldInput, self.session.canAddInput(old) { self.session.addInput(old) }
+                    self.session.commitConfiguration()
+                    return
+                }
+                self.session.addInput(newInput)
+                self.input = newInput
+                self.currentLens = lens
+                self.stateLock.lock(); self._device = dev; self.stateLock.unlock()
+
+                if !self.session.outputs.contains(self.output) {
+                    self.output.alwaysDiscardsLateVideoFrames = true
+                    self.output.setSampleBufferDelegate(self, queue: self.frameQueue)
+                    if self.session.canAddOutput(self.output) { self.session.addOutput(self.output) }
+                }
+
+                if lens == .front && (cinematic || !self.centerStageWanted) {
+                    if dev.formats.contains(where: { $0.isCenterStageSupported }) {
+                        AVCaptureDevice.centerStageControlMode = .app
+                        AVCaptureDevice.isCenterStageEnabled = false
                     }
-                    dev.unlockForConfiguration()
-                    ok = true
-                } catch {}
+                }
+
+                // Step 1: Set activeFormat + frame duration + colorSpace FIRST (before videoSettings!)
+                guard (try? dev.lockForConfiguration()) != nil else {
+                    self.session.commitConfiguration()
+                    return
+                }
+                defer { dev.unlockForConfiguration() }
+
+                var stepErr: NSError?
+                let fmtOk = CloudeTryObjC({
+                    dev.activeFormat = fmt
+                    var dur = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+                    if let r = fmt.videoSupportedFrameRateRanges.first(where: { $0.maxFrameRate >= Double(fps) - 0.1 })
+                        ?? fmt.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+                        if dur < r.minFrameDuration { dur = r.minFrameDuration }
+                        if dur > r.maxFrameDuration { dur = r.maxFrameDuration }
+                    }
+                    dev.activeVideoMinFrameDuration = dur
+                    dev.activeVideoMaxFrameDuration = dur
+                }, &stepErr)
+                if !fmtOk {
+                    fmtFailErr = stepErr
+                    self.session.commitConfiguration()
+                    return
+                }
+
+                // Safe transactional colorSpace & isVideoHDREnabled setup with per-step Obj-C exception guards!
+                let sup = fmt.supportedColorSpaces
+                switch targetProfile {
+                case .srgb:
+                    if sup.contains(.sRGB) { _ = CloudeTryObjC({ dev.activeColorSpace = .sRGB }, &stepErr) }
+                    if fmt.isVideoHDRSupported {
+                        _ = CloudeTryObjC({
+                            dev.automaticallyAdjustsVideoHDREnabled = false
+                            dev.isVideoHDREnabled = false
+                        }, &stepErr)
+                    }
+                    actualColor = .srgb
+
+                case .hdr:
+                    // Prefer sRGB first for Standard Video HDR (most stable across iPhone camera formats),
+                    // falling back to P3_D65 if sRGB isn't listed, then HLG, then SDR — NEVER crash!
+                    if fmt.isVideoHDRSupported && (sup.contains(.sRGB) || sup.contains(.P3_D65)) {
+                        var csOk = false
+                        if sup.contains(.sRGB) {
+                            csOk = CloudeTryObjC({
+                                dev.activeColorSpace = .sRGB
+                                dev.automaticallyAdjustsVideoHDREnabled = false
+                                dev.isVideoHDREnabled = true
+                            }, &stepErr)
+                            if csOk && dev.isVideoHDREnabled {
+                                hdrUsesP3 = false
+                            } else {
+                                csOk = false
+                            }
+                        }
+                        if !csOk && sup.contains(.P3_D65) {
+                            csOk = CloudeTryObjC({
+                                dev.activeColorSpace = .P3_D65
+                                dev.automaticallyAdjustsVideoHDREnabled = false
+                                dev.isVideoHDREnabled = true
+                            }, &stepErr)
+                            if csOk && dev.isVideoHDREnabled {
+                                hdrUsesP3 = true
+                            } else {
+                                csOk = false
+                            }
+                        }
+                        if csOk {
+                            stdHDRActive = true
+                            actualColor = .hdr
+                        } else {
+                            if sup.contains(.sRGB) { _ = CloudeTryObjC({ dev.activeColorSpace = .sRGB }, &stepErr) }
+                            _ = CloudeTryObjC({ dev.isVideoHDREnabled = false }, &stepErr)
+                            actualColor = .srgb
+                            fallbackNote = "Standard Video HDR rejected by format (\(stepErr?.localizedDescription ?? "unsupported")); using sRGB."
+                        }
+                    } else if sup.contains(.HLG_BT2020) {
+                        if CloudeTryObjC({ dev.activeColorSpace = .HLG_BT2020 }, &stepErr) {
+                            actualColor = .hlg
+                            fallbackNote = "Non-Log Video HDR unavailable on this format; using HLG BT.2020."
+                        } else {
+                            actualColor = .srgb
+                            fallbackNote = "HDR unavailable on this format; using sRGB."
+                        }
+                    } else {
+                        if sup.contains(.sRGB) { _ = CloudeTryObjC({ dev.activeColorSpace = .sRGB }, &stepErr) }
+                        actualColor = .srgb
+                        fallbackNote = "Standard HDR isn't supported on \(lens.rawValue) \(mode.label)@\(fps); using sRGB."
+                    }
+
+                case .hlg:
+                    if sup.contains(.HLG_BT2020), CloudeTryObjC({ dev.activeColorSpace = .HLG_BT2020 }, &stepErr) {
+                        actualColor = .hlg
+                    } else {
+                        if sup.contains(.sRGB) { _ = CloudeTryObjC({ dev.activeColorSpace = .sRGB }, &stepErr) }
+                        actualColor = .srgb
+                        fallbackNote = "HLG BT.2020 isn't supported on \(lens.rawValue) \(mode.label)@\(fps); using sRGB."
+                    }
+
+                case .log:
+                    if sup.contains(.appleLog), CloudeTryObjC({ dev.activeColorSpace = .appleLog }, &stepErr) {
+                        actualColor = .log
+                    } else {
+                        if sup.contains(.sRGB) { _ = CloudeTryObjC({ dev.activeColorSpace = .sRGB }, &stepErr) }
+                        actualColor = .srgb
+                        fallbackNote = "Apple Log isn't supported on \(lens.rawValue) \(mode.label)@\(fps); using sRGB."
+                    }
+
+                case .log2:
+                    if sup.contains(.appleLog2), CloudeTryObjC({ dev.activeColorSpace = .appleLog2 }, &stepErr) {
+                        actualColor = .log2
+                    } else if sup.contains(.appleLog), CloudeTryObjC({ dev.activeColorSpace = .appleLog }, &stepErr) {
+                        actualColor = .log
+                        fallbackNote = "Apple Log 2 isn't supported on this format; using Apple Log."
+                    } else {
+                        if sup.contains(.sRGB) { _ = CloudeTryObjC({ dev.activeColorSpace = .sRGB }, &stepErr) }
+                        actualColor = .srgb
+                        fallbackNote = "Apple Log 2 isn't supported on \(lens.rawValue) \(mode.label)@\(fps); using sRGB."
+                    }
+                }
+
+                // Step 2: Now that activeFormat & colorSpace are set, pick output pixel format!
+                // Standard Video HDR stays rock-solid in 8-bit 420v unless the format requires 10-bit.
+                let fmtIs10Bit = Self.is10Bit420(CMFormatDescriptionGetMediaSubType(fmt.formatDescription))
+                let want10Bit = !lowestLatency && (actualColor.is10Bit || (actualColor == .hdr && fmtIs10Bit))
+                let availPix = Set(self.output.availableVideoPixelFormatTypes)
+                let p10 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                let p8  = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                let chosenPix: OSType = (want10Bit && availPix.contains(p10)) ? p10 : p8
+                actual10Bit = (chosenPix == p10)
+                self.output.videoSettings = [
+                    kCVPixelBufferPixelFormatTypeKey as String: chosenPix,
+                    kCVPixelBufferMetalCompatibilityKey as String: true
+                ]
+
+                // Step 3: Cinematic mode (with metadata output validation).
+                if cinematic && fmt.isCinematicVideoCaptureSupported {
+                    var cinErr: NSError?
+                    let okCin = CloudeTryObjC({
+                        newInput.isCinematicVideoCaptureEnabled = true
+                        if !self.session.outputs.contains(self.metadataOutput), self.session.canAddOutput(self.metadataOutput) {
+                            self.session.addOutput(self.metadataOutput)
+                        }
+                        let reqTypes = self.metadataOutput.requiredMetadataObjectTypesForCinematicVideoCapture
+                        let avail = Set(self.metadataOutput.availableMetadataObjectTypes)
+                        let filtered = reqTypes.filter { avail.contains($0) }
+                        if !filtered.isEmpty { self.metadataOutput.metadataObjectTypes = filtered }
+                    }, &cinErr)
+                    cinematicRequestedOk = okCin && newInput.isCinematicVideoCaptureEnabled
+                    if !cinematicRequestedOk && cinErr != nil {
+                        fallbackNote = "Cinematic unavailable on this format (\(cinErr!.localizedDescription))"
+                    }
+                } else if self.session.outputs.contains(self.metadataOutput) {
+                    self.session.removeOutput(self.metadataOutput)
+                }
+
+                self.installRotationCoordinator(dev)
+                if let conn = self.output.connection(with: .video) {
+                    let angle = self.desiredAngle()
+                    if conn.isVideoRotationAngleSupported(angle) {
+                        conn.videoRotationAngle = angle
+                        self.recordEffectiveAngle(angle)
+                    }
+                    if conn.isVideoMirroringSupported {
+                        conn.automaticallyAdjustsVideoMirroring = false
+                        conn.isVideoMirrored = mirrored
+                    }
+                    if conn.isVideoStabilizationSupported {
+                        conn.preferredVideoStabilizationMode = lowestLatency ? .off : self.stabilization
+                    }
+                }
+                self.session.commitConfiguration()
+            }, &cfgErr)
+
+            if !cfgOk || fmtFailErr != nil || self.input !== newInput {
+                let errMsg = fmtFailErr?.localizedDescription ?? cfgErr?.localizedDescription ?? "AVCaptureSession configuration failed"
+                rollback(reason: errMsg)
+                finish(Result(ok: false, cinematicActive: false, activeColor: oldActiveColor, diag: errMsg))
+                return
             }
 
-            self.stateLock.lock(); self._activeColorName = actualColor.label; self.stateLock.unlock()
-
-            var cinematicActive = false
-            if cinematic, ok {
-                newInput.isCinematicVideoCaptureEnabled = true
-                if !self.session.outputs.contains(self.metadataOutput), self.session.canAddOutput(self.metadataOutput) {
-                    self.session.addOutput(self.metadataOutput)
-                }
-                let reqTypes = self.metadataOutput.requiredMetadataObjectTypesForCinematicVideoCapture
-                let avail = Set(self.metadataOutput.availableMetadataObjectTypes)
-                let filtered = reqTypes.filter { avail.contains($0) }
-                if !filtered.isEmpty { self.metadataOutput.metadataObjectTypes = filtered }
-                cinematicActive = newInput.isCinematicVideoCaptureEnabled
-            } else if self.session.outputs.contains(self.metadataOutput) {
-                self.session.removeOutput(self.metadataOutput)
-            }
-
-            self.installRotationCoordinator(dev)
-            if let conn = self.output.connection(with: .video) {
-                let angle = self.desiredAngle()
-                if conn.isVideoRotationAngleSupported(angle) {
-                    conn.videoRotationAngle = angle
-                    self.recordEffectiveAngle(angle)
-                }
-                if conn.isVideoMirroringSupported {
-                    conn.automaticallyAdjustsVideoMirroring = false
-                    conn.isVideoMirrored = mirrored
-                }
-                if conn.isVideoStabilizationSupported {
-                    conn.preferredVideoStabilizationMode = lowestLatency ? .off : self.stabilization
-                }
-            }
-            self.session.commitConfiguration()
-            cinematicActive = cinematicActive && newInput.isCinematicVideoCaptureEnabled
+            let cinematicActive = cinematicRequestedOk && newInput.isCinematicVideoCaptureEnabled
+            let out10 = actual10Bit && (actualColor.is10Bit || actualColor == .hdr)
+            self.activeColorProfile = actualColor
+            self.stateLock.lock()
+            self._activeColorName = actualColor.label
+            self._active10Bit = out10
+            self._standardHDRActive = stdHDRActive
+            self._activeHdrUsesP3 = hdrUsesP3
+            self._lastColorFallbackNote = fallbackNote
+            self.stateLock.unlock()
 
             var bz: CGFloat = 1
             if lens == .backWide, let main = dev.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue, main > 1 {
                 bz = CGFloat(main)
             }
-            self.baseZoom = bz
-            if (try? dev.lockForConfiguration()) != nil { dev.videoZoomFactor = bz; dev.unlockForConfiguration() }
+            let clampedBz = max(dev.minAvailableVideoZoomFactor, min(bz, min(dev.maxAvailableVideoZoomFactor, dev.activeFormat.videoMaxZoomFactor)))
+            self.baseZoom = clampedBz
+            if (try? dev.lockForConfiguration()) != nil {
+                var zErr: NSError?
+                _ = CloudeTryObjC({ dev.videoZoomFactor = clampedBz }, &zErr)
+                dev.unlockForConfiguration()
+            }
             self.refreshStabName()
-            if !self.session.isRunning { self.session.startRunning() }
+            if !self.session.isRunning {
+                var startErr: NSError?
+                _ = CloudeTryObjC({ self.session.startRunning() }, &startErr)
+            }
             self.applyOrientation(dev)
-            self.applyDeviceSettings(dev, cinematic: cinematicActive, actualColor: actualColor)
+            self.applyDeviceSettings(dev, cinematic: cinematicActive, actualColor: actualColor, extraNote: fallbackNote)
             self.installHardwareControlsIfNeeded()
 
-            // Cinematic Video: default aperture f/2.0 (clamped to hardware range!)
+            // Cinematic Video: default simulated aperture f/2.0 (clamped safely to hardware limits!)
             var range: ClosedRange<Float>?
             var defAp: Float?
             if cinematicActive {
                 let f = dev.activeFormat
-                if f.minSimulatedAperture > 0, f.maxSimulatedAperture >= f.minSimulatedAperture {
+                if f.minSimulatedAperture.isFinite && f.maxSimulatedAperture.isFinite
+                    && f.minSimulatedAperture > 0 && f.maxSimulatedAperture >= f.minSimulatedAperture {
                     range = f.minSimulatedAperture...f.maxSimulatedAperture
-                    let wantF2: Float = 2.0
-                    let clamped = max(f.minSimulatedAperture, min(wantF2, f.maxSimulatedAperture))
+                    let clamped = CaptureCapabilityRules.clampedAperture(
+                        requested: 2.0, min: f.minSimulatedAperture, max: f.maxSimulatedAperture
+                    )
                     defAp = clamped
-                    newInput.simulatedAperture = clamped
+                    var apErr: NSError?
+                    _ = CloudeTryObjC({ newInput.simulatedAperture = clamped }, &apErr)
                 }
             }
+
             var diag = ""
             if cinematic && !cinematicActive {
                 let cinFmts = dev.formats.filter { $0.isCinematicVideoCaptureSupported }
@@ -311,9 +638,10 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 }.joined(separator: ",")
                 diag = "\(dev.localizedName) [\(Self.shortType(dev.deviceType))]: \(cinFmts.count) Cinematic fmts (\(list))"
             }
-            finish(Result(ok: ok, cinematicActive: cinematicActive, apertureRange: range,
+            finish(Result(ok: true, cinematicActive: cinematicActive, apertureRange: range,
                           apertureDefault: defAp, activeColor: actualColor,
-                          output10Bit: want10Bit && actualColor.is10Bit, diag: diag))
+                          output10Bit: out10, standardHDRActive: stdHDRActive,
+                          hdrUsesP3: hdrUsesP3, colorFallbackNote: fallbackNote, diag: diag))
         }
     }
 
@@ -366,7 +694,42 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         DispatchQueue.main.async { self.onLocalRecordStatus?(false, msg) }
     }
 
-    // MARK: RotationCoordinator (fixes upright portrait staying upright across 16:9 / 9:16!)
+    // MARK: Session resilience (prevents permanent freeze/crash on interruptions or runtime errors)
+
+    private func installSessionObserversIfNeeded() {
+        guard !sessionObserversInstalled else { return }
+        sessionObserversInstalled = true
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
+        ) { [weak self] note in
+            guard let self else { return }
+            let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            self.sessionQueue.async {
+                self.runtimeNote = "Camera restarted after error: \(err?.localizedDescription ?? "unknown")"
+                if !self.session.isRunning { self.session.startRunning() }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                if !self.session.isRunning { self.session.startRunning() }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                guard self.rotationMode == 0, let d = self.device else { return }
+                self.applyOrientation(d)
+                if self.cinematicOn { self.applyCrop(d) }
+            }
+        }
+    }
+
+    // MARK: RotationCoordinator (fixes upright portrait AND horizontal landscape!)
 
     private func installRotationCoordinator(_ dev: AVCaptureDevice) {
         rotationObs?.invalidate()
@@ -381,7 +744,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     conn.videoRotationAngle = a
                     self.recordEffectiveAngle(a)
                 }
-                _ = d
+                if self.cinematicOn { self.applyCrop(d) }
             }
         }
     }
@@ -393,7 +756,17 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         case 3: return 180
         case 4: return 270
         default:
-            return rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+            if let a = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture {
+                return a
+            }
+            // Safe backup from UIDevice orientation if RotationCoordinator isn't populated yet
+            let isFront = (currentLens == .front)
+            switch UIDevice.current.orientation {
+            case .landscapeLeft:  return isFront ? 180 : 0
+            case .landscapeRight: return isFront ? 0 : 180
+            case .portraitUpsideDown: return 270
+            default: return 90
+            }
         }
     }
 
@@ -409,8 +782,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private static func targetColorSpace(for cp: ColorProfile) -> AVCaptureColorSpace? {
         switch cp {
         case .srgb: return .sRGB
-        case .hlg, .dv: return .HLG_BT2020
-        case .log: return .appleLog
+        case .hdr:  return .P3_D65
+        case .hlg:  return .HLG_BT2020
+        case .log:  return .appleLog
         case .log2: return .appleLog2
         }
     }
@@ -419,7 +793,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         t == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
     }
     private static func is10Bit420(_ t: FourCharCode) -> Bool {
-        t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || t == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        t == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+        t == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
     }
 
     private static func usable(_ f: AVCaptureDevice.Format, cinematic: Bool) -> Bool {
@@ -464,35 +839,71 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     static func bestFormat(_ dev: AVCaptureDevice, mode: VideoMode, fps: Int, cinematic: Bool,
-                           preferColor: AVCaptureColorSpace? = nil, ratio: AVCaptureDevice.AspectRatio? = nil) -> AVCaptureDevice.Format? {
+                           preferColor: AVCaptureColorSpace? = nil, preferVideoHDR: Bool = false,
+                           ratio: AVCaptureDevice.AspectRatio? = nil) -> AVCaptureDevice.Format? {
         var cands = dev.formats.filter { f in
             let d = effectiveSize(f)
             return d.0 == mode.width && d.1 == mode.height && usable(f, cinematic: cinematic)
-                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) }
+                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) - 0.1 }
                 && (!cinematic || f.isCinematicVideoCaptureSupported)
+        }
+        // If user explicitly picked Apple Log / Log 2 / HLG and the current mode/fps lacks it,
+        // auto-search ALL usable formats on this lens (just like Blackmagic Camera!).
+        if let cs = preferColor, cs != .sRGB && !preferVideoHDR {
+            let csInCands = cands.filter { $0.supportedColorSpaces.contains(cs) }
+            if csInCands.isEmpty {
+                let csAll = dev.formats.filter { f in
+                    usable(f, cinematic: cinematic) && f.supportedColorSpaces.contains(cs)
+                }
+                if !csAll.isEmpty {
+                    let csSameFps = csAll.filter { $0.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) - 0.1 } }
+                    cands = csSameFps.isEmpty ? csAll : csSameFps
+                }
+            } else {
+                cands = csInCands
+            }
+        }
+        // Fallback for Cinematic front cameras whose native dimensions differ from 16:9 standard modes.
+        if cands.isEmpty && cinematic {
+            cands = dev.formats.filter { f in
+                f.isCinematicVideoCaptureSupported && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(fps) - 0.1 }
+            }
+            if cands.isEmpty {
+                cands = dev.formats.filter { $0.isCinematicVideoCaptureSupported }
+            }
         }
         guard !cands.isEmpty else { return nil }
 
         if let ratio {
             let withRatio = cands.filter { $0.supportedDynamicAspectRatios.contains(ratio) }
-            if !withRatio.isEmpty { cands = withRatio }
-            else {
+            if !withRatio.isEmpty {
+                cands = withRatio
+            } else {
                 let anyDyn = cands.filter { !$0.supportedDynamicAspectRatios.isEmpty }
                 if !anyDyn.isEmpty { cands = anyDyn }
             }
+            if !cinematic {
+                let smart = cands.filter { $0.isSmartFramingSupported }
+                if !smart.isEmpty { cands = smart }
+            }
         }
-        let smart = cands.filter { $0.isSmartFramingSupported }
-        if !smart.isEmpty { cands = smart }
 
-        let prefer10 = (preferColor != nil && preferColor != .sRGB)
+        if preferVideoHDR {
+            let hdrFmts = cands.filter { $0.isVideoHDRSupported && ($0.supportedColorSpaces.contains(.sRGB) || $0.supportedColorSpaces.contains(.P3_D65)) }
+            if !hdrFmts.isEmpty { cands = hdrFmts }
+        }
+
+        let prefer10 = (preferColor != nil && preferColor != .sRGB && !preferVideoHDR)
         if let cs = preferColor, prefer10 {
             let matching = cands.filter { $0.supportedColorSpaces.contains(cs) }
             if !matching.isEmpty { cands = matching }
         }
 
         return cands.max { a, b in
-            let ac = a.supportedDynamicAspectRatios.count, bc = b.supportedDynamicAspectRatios.count
-            if ac != bc { return ac < bc }
+            if !cinematic {
+                let ac = a.supportedDynamicAspectRatios.count, bc = b.supportedDynamicAspectRatios.count
+                if ac != bc { return ac < bc }
+            }
             if !prefer10 && !cinematic {
                 let a8 = is8Bit420(CMFormatDescriptionGetMediaSubType(a.formatDescription)) ? 1 : 0
                 let b8 = is8Bit420(CMFormatDescriptionGetMediaSubType(b.formatDescription)) ? 1 : 0
@@ -512,7 +923,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         for f in dev.formats where usable(f, cinematic: cinematic) {
             if cinematic && !f.isCinematicVideoCaptureSupported { continue }
             let d = effectiveSize(f)
-            guard d.1 >= 720, d.0 >= d.1, abs(Double(d.0) / Double(d.1) - 16.0 / 9.0) < 0.03 else { continue }
+            let ratio = Double(d.0) / Double(max(1, d.1))
+            let ratioOk = abs(ratio - 16.0 / 9.0) < 0.03 || (cinematic && (abs(ratio - 4.0 / 3.0) < 0.04 || abs(ratio - 1.0) < 0.04))
+            guard d.1 >= 720, d.0 >= d.1, ratioOk else { continue }
             let m = VideoMode(width: d.0, height: d.1)
             let maxFps = f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
             best[m] = max(best[m] ?? 0, maxFps)
@@ -583,10 +996,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             // Keep horizon-level orientation untouched! Do NOT reset videoRotationAngle to 0.
             self.applyOrientation(dev)
             let want = Self.ratio(for: clamped)
+            let otherFmtHasRatio = dev.formats.contains {
+                $0.supportedDynamicAspectRatios.contains(want) && (!self.cinematicOn || $0.isCinematicVideoCaptureSupported)
+            }
             if allowReconfigure
                 && !dev.activeFormat.supportedDynamicAspectRatios.contains(want)
-                && dev.formats.contains(where: { $0.supportedDynamicAspectRatios.contains(want) })
-                && !self.cinematicOn {
+                && otherFmtHasRatio {
                 DispatchQueue.main.async { self.onNeedReconfigure?() }
                 return
             }
@@ -595,30 +1010,28 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     @discardableResult
-    private func applyCrop(_ dev: AVCaptureDevice) -> Bool {
+    private func applyCrop(_ dev: AVCaptureDevice, allowFlip: Bool = true) -> Bool {
         let idx = cropIndex
-        let want = Self.ratio(for: idx)
         let f = dev.activeFormat
         let supported = f.supportedDynamicAspectRatios
         let epoch = cropEpoch
+        let targetAsp = Self.cropAspects[idx]
+        let want = allowFlip ? Self.ratio(for: idx) : Self.swappedRatios[idx]
 
+        // Per Apple AVFoundation docs: use setDynamicAspectRatio(_:completionHandler:) whenever the
+        // ACTIVE format (including Cinematic on iPhone 17's square front sensor!) lists `want` in
+        // `supportedDynamicAspectRatios`. Fall back to clean post-rotation center-crop ONLY if
+        // unsupported or if the hardware rejects / ignores the ratio.
         guard supported.contains(want) else {
             hardwareCropActive = false
-            // Always fall back to clean software center-crop (fixes Cinematic + rear + non-square formats!)
-            let fallbackAspect: Double? = (idx == 0) ? nil : Self.cropAspects[idx]
+            let fallbackAspect: Double? = (idx == 2) ? 1.0 : targetAsp
             DispatchQueue.main.async { self.onSoftwareCrop?(fallbackAspect) }
-            if idx == 0 {
+            if idx == 0 && !cinematicOn {
                 runtimeNote = ""
-                return true
-            }
-            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            let supStr = supported.isEmpty ? "none" : supported.map(Self.ratioLabel).joined(separator: ",")
-            if cinematicOn {
-                runtimeNote = "Cinematic \(Self.cropNames[idx]): center-crop active (iOS format lacks dynamic ratio)"
-            } else if currentLens == .front {
-                runtimeNote = "\(dev.localizedName) [\(Self.shortType(dev.deviceType))] fmt \(d.width)x\(d.height) smart=\(f.isSmartFramingSupported) ratios=[\(supStr)] — center-crop"
             } else {
-                runtimeNote = "Rear lens \(Self.cropNames[idx]): center-crop active"
+                let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                let supStr = supported.isEmpty ? "none" : supported.map(Self.ratioLabel).joined(separator: ",")
+                runtimeNote = "\(cinematicOn ? "Cinematic" : currentLens.rawValue) \(Self.cropNames[idx]): center-crop [\(Self.shortType(dev.deviceType)) \(d.width)x\(d.height) ratios=\(supStr)]"
             }
             return false
         }
@@ -626,7 +1039,15 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         hardwareCropActive = true
         DispatchQueue.main.async { self.onSoftwareCrop?(nil) }
 
-        if dev.dynamicAspectRatio == want {
+        if dev.dynamicAspectRatio == want && allowFlip {
+            let dd = dev.dynamicDimensions
+            if dd.width >= 4 && dd.height >= 4 {
+                let da = Double(dd.width) / Double(dd.height)
+                if abs(da - targetAsp) >= 0.08 && abs(da - (1.0 / targetAsp)) < 0.08 && idx != 2
+                    && supported.contains(Self.swappedRatios[idx]) {
+                    return applyCrop(dev, allowFlip: false)
+                }
+            }
             updateCropDiag(dev, epoch: epoch, prefix: "HW crop \(Self.cropNames[idx])")
             return true
         }
@@ -634,24 +1055,61 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             runtimeNote = "Crop \(Self.cropNames[idx]) failed: could not lock camera"
             return false
         }
-        dev.setDynamicAspectRatio(want) { [weak self] _, err in
-            guard let self else { return }
-            self.sessionQueue.async {
-                guard self.cropEpoch == epoch else { return }
-                if let err {
-                    self.hardwareCropActive = false
-                    let fallbackAspect: Double? = (idx == 0) ? nil : Self.cropAspects[idx]
-                    DispatchQueue.main.async { self.onSoftwareCrop?(fallbackAspect) }
-                    self.runtimeNote = "HW crop \(Self.cropNames[idx]) failed (\(err.localizedDescription)); center-crop"
-                    return
-                }
-                self.sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    guard let self, self.cropEpoch == epoch, let d = self.device else { return }
-                    self.updateCropDiag(d, epoch: epoch, prefix: "HW crop \(Self.cropNames[self.cropIndex])")
+        var cErr: NSError?
+        _ = CloudeTryObjC({
+            dev.setDynamicAspectRatio(want) { [weak self] _, err in
+                guard let self else { return }
+                self.sessionQueue.async {
+                    guard self.cropEpoch == epoch else { return }
+                    if let err {
+                        self.hardwareCropActive = false
+                        DispatchQueue.main.async { self.onSoftwareCrop?(targetAsp) }
+                        self.runtimeNote = "HW crop \(Self.cropNames[idx]) rejected (\(err.localizedDescription)); center-crop"
+                        return
+                    }
+                    // Verify via Apple's dynamicDimensions right away + real delivered frame shortly after!
+                    if let d = self.device {
+                        let dd = d.dynamicDimensions
+                        if dd.width >= 4 && dd.height >= 4 {
+                            let da = Double(dd.width) / Double(dd.height)
+                            let matchDirect = abs(da - targetAsp) < 0.08
+                            let matchInverted = abs(da - (1.0 / targetAsp)) < 0.08
+                            if !matchDirect && matchInverted && allowFlip && idx != 2 && d.activeFormat.supportedDynamicAspectRatios.contains(Self.swappedRatios[idx]) {
+                                _ = self.applyCrop(d, allowFlip: false)
+                                return
+                            }
+                        }
+                    }
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        guard let self, self.cropEpoch == epoch, let d = self.device else { return }
+                        self.stateLock.lock(); let bw = self._lastBufW, bh = self._lastBufH; self.stateLock.unlock()
+                        if bw >= 4 && bh >= 4 {
+                            let curAspect = Double(bw) / Double(bh)
+                            let matchDirect = abs(curAspect - targetAsp) < 0.08
+                            let matchInverted = abs(curAspect - (1.0 / targetAsp)) < 0.08
+                            if !matchDirect && matchInverted && allowFlip && idx != 2 && d.activeFormat.supportedDynamicAspectRatios.contains(Self.swappedRatios[idx]) {
+                                _ = self.applyCrop(d, allowFlip: false)
+                                return
+                            }
+                            if !matchDirect {
+                                self.hardwareCropActive = false
+                                DispatchQueue.main.async { self.onSoftwareCrop?(targetAsp) }
+                                self.runtimeNote = "HW crop \(Self.cropNames[idx]) gave \(bw)x\(bh); center-crop enforced"
+                                return
+                            }
+                        }
+                        self.updateCropDiag(d, epoch: epoch, prefix: "\(self.cinematicOn ? "Cin+HW" : "HW") crop \(Self.cropNames[self.cropIndex])")
+                    }
                 }
             }
-        }
+        }, &cErr)
         dev.unlockForConfiguration()
+        if let cErr {
+            hardwareCropActive = false
+            DispatchQueue.main.async { self.onSoftwareCrop?(targetAsp) }
+            runtimeNote = "HW crop error (\(cErr.localizedDescription)); center-crop active"
+            return false
+        }
         return true
     }
 
@@ -671,11 +1129,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         runtimeNote = "\(prefix)\(csWarn) [\(Self.shortType(dev.deviceType)) fmt \(fd.width)x\(fd.height) smart=\(f.isSmartFramingSupported) ratios=\(sup) dyn=\(dr) \(dd.width)x\(dd.height) rot=\(Int(angle))° out=\(bw)x\(bh)]"
     }
 
-    private func applyDeviceSettings(_ dev: AVCaptureDevice, cinematic: Bool, actualColor: ColorProfile) {
+    private func applyDeviceSettings(_ dev: AVCaptureDevice, cinematic: Bool, actualColor: ColorProfile, extraNote: String = "") {
         var notes: [String] = []
-        if colorProfileWanted != .srgb && actualColor == .srgb && !lowestLatencyWanted {
-            notes.append("\(colorProfileWanted.label) isn't supported on \(currentLens.rawValue) — using sRGB")
-        }
+        if !extraNote.isEmpty { notes.append(extraNote) }
         if (try? dev.lockForConfiguration()) != nil {
             let fpsNow = dev.activeVideoMinFrameDuration.seconds > 0 ? 1 / dev.activeVideoMinFrameDuration.seconds : 30
             if dev.activeFormat.isAutoVideoFrameRateSupported { dev.isAutoVideoFrameRateEnabled = false }
@@ -685,10 +1141,17 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if lowLightWanted && fpsNow > 31 {
                 notes.append("Low-light boost off above 30 fps")
             }
-            // Note: Apple forbids manually setting isVideoHDREnabled when activeColorSpace is HLG_BT2020/appleLog/appleLog2.
-            if actualColor == .srgb && dev.activeFormat.isVideoHDRSupported {
-                dev.automaticallyAdjustsVideoHDREnabled = false
-                dev.isVideoHDREnabled = false
+            // Note: Only mutate isVideoHDREnabled when it actually differs (avoids live session crashes!)
+            let cs = dev.activeColorSpace
+            if cs != .HLG_BT2020 && cs != .appleLog && cs != .appleLog2 && dev.activeFormat.isVideoHDRSupported {
+                let wantHDR = (actualColor == .hdr)
+                if dev.isVideoHDREnabled != wantHDR {
+                    var hErr: NSError?
+                    _ = CloudeTryObjC({
+                        dev.automaticallyAdjustsVideoHDREnabled = false
+                        dev.isVideoHDREnabled = wantHDR
+                    }, &hErr)
+                }
             }
             if dev.hasTorch && dev.isTorchAvailable {
                 if torchLevel <= 0 { dev.torchMode = .off }
@@ -714,13 +1177,13 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     func setLowLightBoost(_ on: Bool) {
         sessionQueue.async {
             self.lowLightWanted = on
-            if let d = self.device { self.applyDeviceSettings(d, cinematic: self.cinematicOn, actualColor: self.colorProfileWanted) }
+            if let d = self.device { self.applyDeviceSettings(d, cinematic: self.cinematicOn, actualColor: self.activeColorProfile) }
         }
     }
     func setCenterStage(_ on: Bool) {
         sessionQueue.async {
             self.centerStageWanted = on
-            if let d = self.device { self.applyDeviceSettings(d, cinematic: self.cinematicOn, actualColor: self.colorProfileWanted) }
+            if let d = self.device { self.applyDeviceSettings(d, cinematic: self.cinematicOn, actualColor: self.activeColorProfile) }
         }
     }
 
@@ -739,7 +1202,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     func setLockFocus(_ on: Bool) {
         withDevice { d in
             self.lockFocusWanted = on
-            if self.cinematicOn {
+            if let inp = self.input, inp.isCinematicVideoCaptureEnabled, d.activeFormat.isCinematicVideoCaptureSupported {
                 if on { d.setCinematicVideoFixedFocus(at: self.lastFocusPoint, focusMode: .strong) }
                 else { d.setCinematicVideoTrackingFocus(at: self.lastFocusPoint, focusMode: .strong) }
                 return
@@ -793,10 +1256,13 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     func setSimulatedAperture(_ f: Float) {
         sessionQueue.async {
-            guard let i = self.input, i.isCinematicVideoCaptureEnabled else { return }
+            guard let i = self.input, i.isCinematicVideoCaptureEnabled,
+                  i.device.activeFormat.isCinematicVideoCaptureSupported else { return }
             let fmt = i.device.activeFormat
             guard fmt.maxSimulatedAperture >= fmt.minSimulatedAperture, fmt.maxSimulatedAperture > 0 else { return }
-            i.simulatedAperture = max(fmt.minSimulatedAperture, min(f, fmt.maxSimulatedAperture))
+            i.simulatedAperture = CaptureCapabilityRules.clampedAperture(
+                requested: f, min: fmt.minSimulatedAperture, max: fmt.maxSimulatedAperture
+            )
         }
     }
 
@@ -804,7 +1270,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let clamped = CGPoint(x: max(0, min(1, point.x)), y: max(0, min(1, point.y)))
         lastFocusPoint = clamped
         withDevice { d in
-            if cinematic && self.cinematicOn {
+            if cinematic, let inp = self.input, inp.isCinematicVideoCaptureEnabled,
+               d.activeFormat.isCinematicVideoCaptureSupported {
                 d.setCinematicVideoTrackingFocus(at: clamped, focusMode: .strong)
             } else {
                 if !self.lockFocusWanted && !self.manualFocusWanted {

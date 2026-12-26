@@ -37,7 +37,7 @@ private struct InfoPopup: Identifiable {
 /// and 1-minute PC-connected pure-black GPU-saving blank screen.
 struct ContentView: View {
     @EnvironmentObject var e: StreamEngine
-    @State private var activeTab = 0 // 0=Cam, 1=Color/Log, 2=Retouch/BG, 3=Audio/Mic, 4=Guides
+    @State private var activeTab = 0 // 0=Cam, 1=Exposure, 2=Color, 3=Beauty, 4=Audio, 5=Guides
     @State private var showDrawer = true
     @State private var photoItem: PhotosPickerItem?
     @State private var showLUTPicker = false
@@ -110,13 +110,13 @@ struct ContentView: View {
                 Circle().fill(e.connected ? .green : .orange).frame(width: 8, height: 8)
                 hudPill(e.lens.rawValue, e.mode.label + "@" + "\(e.fps)") { activeTab = 0; showDrawer = true }
                 hudPill("CODEC", "\(e.codec.rawValue)") { activeTab = 0; showDrawer = true }
-                hudPill("COLOR", e.colorProfile.rawValue.uppercased() + (e.rawPassthrough ? " RAW" : "")) { activeTab = 1; showDrawer = true }
+                hudPill("COLOR", e.colorProfile.rawValue.uppercased() + (e.rawPassthrough ? " RAW" : "")) { activeTab = 2; showDrawer = true }
                 hudPill("CROP", CameraController.cropNames[e.crop]) { activeTab = 0; showDrawer = true }
                 if e.cinematicActive {
                     hudPill("IRIS", "f/\(String(format: "%.1f", e.aperture))") { activeTab = 0; showDrawer = true }
                 }
-                hudPill("ISO", e.manualExposure ? "\(Int(e.iso))" : "AUTO") { activeTab = 0; showDrawer = true }
-                hudPill("WB", e.manualWB ? "\(Int(e.kelvin))K" : "AUTO") { activeTab = 0; showDrawer = true }
+                hudPill("ISO", e.manualExposure ? "\(Int(e.iso))" : "AUTO") { activeTab = 1; showDrawer = true }
+                hudPill("WB", e.manualWB ? "\(Int(e.kelvin))K" : "AUTO") { activeTab = 1; showDrawer = true }
                 if e.lowestLatency {
                     Text("LOW LAT").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 3)
                         .background(Color.green.opacity(0.28)).cornerRadius(5)
@@ -164,20 +164,23 @@ struct ContentView: View {
     // MARK: Bottom Action Bar
 
     private var hudBottomBar: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(["Cam", "Color", "Retouch", "Audio", "Guides"].enumerated()), id: \.offset) { idx, name in
-                Button(name) {
-                    e.touch()
-                    if activeTab == idx && showDrawer { showDrawer = false }
-                    else { activeTab = idx; showDrawer = true }
+        HStack(spacing: 5) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(["Cam", "Exp", "Color", "Beauty", "Audio", "Guides"].enumerated()), id: \.offset) { idx, name in
+                        Button(name) {
+                            e.touch()
+                            if activeTab == idx && showDrawer { showDrawer = false }
+                            else { activeTab = idx; showDrawer = true }
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(showDrawer && activeTab == idx ? Color.white : Color.white.opacity(0.14))
+                        .foregroundStyle(showDrawer && activeTab == idx ? .black : .white)
+                        .cornerRadius(8)
+                    }
                 }
-                .font(.caption.bold())
-                .padding(.horizontal, 9).padding(.vertical, 6)
-                .background(showDrawer && activeTab == idx ? Color.white : Color.white.opacity(0.14))
-                .foregroundStyle(showDrawer && activeTab == idx ? .black : .white)
-                .cornerRadius(8)
             }
-            Spacer()
             Button(action: { e.touch(); e.setLocalRecording(!e.localRecording) }) {
                 Circle().fill(e.localRecording ? .red : .white.opacity(0.25))
                     .overlay(Circle().stroke(Color.white, lineWidth: 2))
@@ -204,9 +207,10 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 9) {
                     switch activeTab {
                     case 0: cameraTab
-                    case 1: colorTab
-                    case 2: retouchTab
-                    case 3: audioTab
+                    case 1: exposureTab
+                    case 2: colorTab
+                    case 3: retouchTab
+                    case 4: audioTab
                     default: guidesTab
                     }
                 }.padding(.bottom, 4)
@@ -226,6 +230,9 @@ struct ContentView: View {
 
     private var cameraTab: some View {
         VStack(alignment: .leading, spacing: 8) {
+            infoToggle("Process Everything on PC (Stable FPS)", $e.pcOffload,
+                       "Phone sends a pure zero-GPU hardware-encoded stream (locked 30/60/120 fps, minimal heat & ultra-low delay). Windows PC simulates Cinematic bokeh, skin retouch, background blur, Rec.709 & grading!",
+                       "Disables Apple's native depth-map Cinematic engine on iPhone while ON (uses PC software portrait bokeh instead). Requires Windows PC app.")
             infoToggle("Lowest Latency Mode", $e.lowestLatency,
                        "Lowest possible glass-to-glass delay (8-bit sRGB, stab off, zero effects, zero frame delay).",
                        "Disables 10-bit Log/HDR, face retouch, background blur, and stabilization.")
@@ -255,6 +262,7 @@ struct ContentView: View {
             infoToggle("Cinematic Video (default f/2.0)", $e.cinematic,
                        "Natural hardware-accelerated bokeh and rack focus tracking.",
                        "Slightly more latency; Apple restricts dynamic sensor crop (center-crop used instead).")
+                .disabled(!e.cinematicSupported && !e.cinematic)
             if e.cinematicActive {
                 slider("Aperture f/\(String(format: "%.1f", e.aperture))", $e.aperture, e.apertureRange)
             }
@@ -271,26 +279,35 @@ struct ContentView: View {
                 }
             }
             HStack {
-                Toggle("Low light", isOn: $e.lowLightBoost)
-                Toggle("Center Stage", isOn: $e.centerStage)
+                infoToggle("Low-light boost", $e.lowLightBoost,
+                           "Brightens dim rooms cleanly at 24–30 fps by extending exposure automatically when light drops.",
+                           "Automatically pauses above 30 fps (60/120 fps shutters are too short); can add mild motion blur in very dark rooms. Currently: \(e.camera.lowLightActive ? "ACTIVE" : (e.fps > 30 ? "Standby (>30 fps)" : "Standby (bright / unsupported)")).")
+                Toggle("Center Stage", isOn: $e.centerStage).disabled(e.cinematic)
             }.font(.caption)
+        }
+    }
+
+    private var exposureTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
             slider("Exposure \(String(format: "%+.1f", e.exposureBias)) EV", $e.exposureBias, -3...3)
-            slider("Flash \(Int(e.torchPct))%", $e.torchPct, 0...100)
+            slider("Flash / Torch \(Int(e.torchPct))%", $e.torchPct, 0...100)
             HStack {
                 Toggle("Lock AE", isOn: $e.lockExposure)
                 Toggle("Lock AF", isOn: $e.lockFocus)
-                Toggle("Auto blank 1m", isOn: $e.autoDim)
             }.font(.caption)
             Toggle("Manual exposure", isOn: $e.manualExposure).font(.caption)
             if e.manualExposure {
                 slider("ISO \(Int(e.iso))", $e.iso, 25...3200)
                 slider("Shutter 1/\(Int(e.shutterDenominator))", $e.shutterDenominator, 30...1000)
             }
-            Toggle("Manual focus", isOn: $e.manualFocus).font(.caption)
-            if e.manualFocus { slider("Focus", $e.focusPosition, 0...1) }
+            Toggle("Manual focus", isOn: $e.manualFocus).font(.caption).disabled(e.cinematicActive)
+            if e.cinematicActive {
+                Text("Cinematic active: tap the live preview to rack-focus or use Lock AF.").font(.caption2).foregroundStyle(.secondary)
+            } else if e.manualFocus {
+                slider("Focus", $e.focusPosition, 0...1)
+            }
             Toggle("Manual white balance", isOn: $e.manualWB).font(.caption)
             if e.manualWB { slider("\(Int(e.kelvin)) K", $e.kelvin, 2500...8000) }
-            Button("Reset all adjustments") { e.resetDefaults() }.font(.caption)
         }
     }
 
@@ -298,17 +315,22 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Picker("Color Profile", selection: $e.colorProfile) {
-                    ForEach(ColorProfile.allCases) { Text($0.label).tag($0) }
+                    ForEach(e.availableProfiles) { Text($0.label).tag($0) }
                 }.pickerStyle(.menu)
-                infoBtn("Color Profiles",
-                        "HLG BT.2020 & Dolby Vision 8.4 preserve wide HDR highlights. Apple Log / Log 2 capture maximum dynamic range for grading in DaVinci Resolve / Premiere.",
-                        "10-bit Log/HDR uses HEVC Main10 and higher bitrate. Un-graded Log looks flat in Zoom/Meet unless toned/LUT'd.")
+                infoBtn("Color Profiles & Hardware Check",
+                        "Standard HDR enables non-Log Video HDR (EDR). HLG BT.2020 & Apple Log / Log 2 stream genuine 10-bit HEVC Main10. Selecting Apple Log auto-switches to a compatible lens format (e.g. 4K) if available.",
+                        "Plain HLG live streams are NOT labeled Dolby Vision 8.4 (no live RPU metadata). Un-graded Log looks flat unless Rec.709 conversion or a LUT is enabled.\n\nDetected: \(e.colorDebug)")
             }
             infoToggle("Raw Passthrough (grade elsewhere)", $e.rawPassthrough,
-                       "Untouched 10-bit HEVC Main10 stream with zero GPU grading/effects loss.",
-                       "Bypasses LUTs, retouch, and background blur on phone; looks flat until graded on PC/editor.")
-            if e.colorProfile == .log || e.colorProfile == .log2 {
-                Toggle("Native Log -> Rec.709 preview curve", isOn: $e.toneMapLog).font(.caption)
+                       "Untouched 10-bit stream with zero phone-side grading/effects loss.",
+                       "Bypasses LUTs, retouch, Rec.709 conversion, and background blur. Note: 10-bit HEVC Main10 stays active for Log/HLG even with Raw Passthrough OFF.")
+            if e.colorProfile != .srgb {
+                infoToggle("Convert HDR / Log -> Rec.709 Output", $e.toneMapLog,
+                           "Sends crisp Rec.709-converted video straight to PC, Zoom, OBS & macOS (no flat gray Log or washed-out HDR).",
+                           "Converts 10-bit HDR/Log to 8-bit Rec.709 on iPhone. Leave OFF when grading raw 10-bit on PC or DaVinci Resolve.")
+            }
+            if !e.lastConfigError.isEmpty {
+                Text(e.lastConfigError).font(.caption2).foregroundStyle(.orange).lineLimit(3)
             }
             HStack {
                 Button(e.lutName.map { "LUT: \($0)" } ?? "Import .cube LUT") { showLUTPicker = true }
@@ -325,9 +347,14 @@ struct ContentView: View {
 
     private var retouchTab: some View {
         VStack(alignment: .leading, spacing: 8) {
-            infoToggle("Pro Face Retouch (Freq. Separation)", $e.retouchEnabled,
-                       "Uses Vision face landmarks to smooth ONLY skin while preserving real pore texture, eyes, brows, lips, teeth & hair razor-sharp.",
-                       "Adds GPU load; bypassed in Lowest Latency or Raw Passthrough modes.")
+            if e.lowestLatency || e.rawPassthrough {
+                Text(e.lowestLatency ? "Bypassed while Lowest Latency Mode is ON." : "Bypassed while Raw Passthrough is ON (grade elsewhere).")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+            infoToggle("Pro Face Retouch (Native Metal Y+UV)", $e.retouchEnabled,
+                       "Direct single-pass Metal compute shader on native Y+UV planes (~1 ms @ 4K60, zero RGB roundtrip, zero 180° flip, zero HLG/Log red shift!). Preserves pores, eyes & hair via edge-preserving bilateral filtering.",
+                       "Note: Apple's iPhone 18 Pro Max Photographic Styles Soft Skin is still-photo only (not a public 60fps video streaming API). Toggle 'Process Everything on PC' in Cam for 0% phone GPU load.")
+                .disabled(e.lowestLatency || e.rawPassthrough)
             if e.retouchEnabled {
                 slider("Skin smoothing \(Int(e.retouchSmooth * 100))%", $e.retouchSmooth, 0...1)
                 slider("Pore texture keep \(Int(e.retouchTexture * 100))%", $e.retouchTexture, 0...1)
@@ -335,6 +362,10 @@ struct ContentView: View {
                 slider("Under-eye lift \(Int(e.retouchUnderEye * 100))%", $e.retouchUnderEye, 0...1)
                 slider("Eye clarity \(Int(e.retouchEyeClarity * 100))%", $e.retouchEyeClarity, 0...1)
                 slider("Teeth brighten \(Int(e.retouchTeeth * 100))%", $e.retouchTeeth, 0...1)
+                slider("Soft-skin glow \(Int(e.retouchGlow * 100))%", $e.retouchGlow, 0...1)
+                slider("Natural skin warmth \(String(format: "%+.2f", e.retouchWarmth))", $e.retouchWarmth, -1...1)
+                Text("Async Vision + ¼-res GPU blur tuned for smooth 4K 60fps. Soft-skin glow & skin-protected warmth are software CoreImage styles inspired by Photographic Styles 3.")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             Divider()
             Picker("Background", selection: $e.background) {
@@ -386,6 +417,8 @@ struct ContentView: View {
             }.font(.caption)
             Text(String(format: "Peak L: %.0f dB   R: %.0f dB  (%@)", e.vuPeakL, e.vuPeakR, e.audio.activeInputName))
                 .font(.caption2.monospaced()).foregroundStyle(.secondary)
+            Text("\(e.audio.statusMessage)  •  \(e.audio.packetsCaptured) pkts")
+                .font(.caption2).foregroundStyle(e.audio.isRunning ? .green : .orange).lineLimit(2)
         }
     }
 
@@ -400,6 +433,9 @@ struct ContentView: View {
             Picker("Frame guide", selection: $e.guideAspect) {
                 Text("Off").tag(0); Text("16:9").tag(1); Text("9:16").tag(2); Text("2.39:1").tag(3); Text("4:3").tag(4); Text("1:1").tag(5)
             }.pickerStyle(.segmented)
+            Divider()
+            Toggle("Auto blank iPhone screen after 1 min", isOn: $e.autoDim).font(.caption)
+            Button("Reset all defaults (Back 4K30 Cinematic)") { e.resetDefaults() }.font(.caption)
         }
     }
 

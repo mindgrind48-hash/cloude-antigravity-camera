@@ -40,3 +40,4 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.filmybro48.cloudecam
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_OBJC_BRIDGING_HEADER: CloudeCam/CloudeCam-Bridging-Header.h

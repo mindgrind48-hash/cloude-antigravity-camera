@@ -12,6 +12,8 @@
 #include <vector>
 #include "stb_image.h"
 #include "json_mini.h"
+#include "color_convert.h"
+#include "pc_effects.h"
 
 struct Lut3D {
     int size = 0;
@@ -88,7 +90,10 @@ struct OverlayItem {
         if (kind == OVL_IMAGE) {
             if (imagePath.empty()) return false;
             int iw = 0, ih = 0, ic = 0;
-            unsigned char* data = stbi_load(imagePath.c_str(), &iw, &ih, &ic, 4);
+            FILE* fp = _wfopen(js::Utf8ToWide(imagePath).c_str(), L"rb");
+            if (!fp) return false;
+            unsigned char* data = stbi_load_from_file(fp, &iw, &ih, &ic, 4);
+            fclose(fp);
             if (!data || iw <= 0 || ih <= 0) return false;
             float maxW = 240.0f * scale;
             float sc = (iw > maxW) ? (maxW / iw) : scale;
@@ -169,7 +174,8 @@ struct OverlayItem {
 
 struct PcColorSettings {
     bool enabled = false;        // PC-side grading (useful when phone streams Raw Passthrough Log!)
-    bool toneMapLog = false;     // Apple Log / HLG -> Rec.709 curve on PC
+    bool toneMapLog = false;     // Convert HDR / HLG / Apple Log / Log 2 -> Rec.709 on PC
+    std::string activeProfile = "srgb";
     float exposure = 0.0f;       // -2 ... +2
     float contrast = 1.0f;       // 0.5 ... 1.8
     float saturation = 1.0f;     // 0 ... 2.0
@@ -187,10 +193,12 @@ struct SceneState {
     float pipX = 0.72f, pipY = 0.70f, pipScale = 0.24f;
     std::vector<OverlayItem> overlays;
     PcColorSettings color;
+    PcEffectsSettings pcEffects;
+    PcEffectsProcessor pcFx;
     OverlayItem privacyCache;
 
     bool NeedsCompose() const {
-        if (privacyCard || pipEnabled || color.enabled || color.toneMapLog || color.lut.size >= 2) return true;
+        if (privacyCard || pipEnabled || pcEffects.NeedsRun() || color.enabled || color.toneMapLog || color.lut.size >= 2) return true;
         for (const auto& o : overlays) if (o.visible) return true;
         return false;
     }
@@ -215,6 +223,11 @@ struct SceneState {
             return;
         }
 
+        // PC Offload effects (simulated Cinematic bokeh, BG blur, skin retouch on desktop CPU/GPU)
+        if (pcEffects.NeedsRun()) {
+            pcFx.Apply(bgra, w, h, pcEffects);
+        }
+
         // PC-side Apple Log tone-map / color grade / 3D LUT
         if (color.enabled || color.toneMapLog || color.lut.size >= 2) {
             float expMul = std::pow(2.0f, color.exposure);
@@ -231,12 +244,12 @@ struct SceneState {
                     float b = (p & 255) / 255.0f;
 
                     if (color.toneMapLog) {
-                        // Clean S-curve lifting flat Apple Log into Rec.709-like contrast
-                        auto logCurve = [](float v) {
-                            v = std::max(0.0f, std::min(1.0f, (v - 0.06f) / 0.86f));
-                            return v * v * (3.0f - 2.0f * v);
-                        };
-                        r = logCurve(r); g = logCurve(g); b = logCurve(b);
+                        // Uses the single shared official Apple Log / BT.2100 HLG / Standard HDR converter.
+                        // Never runs on "srgb" (including when iPhone already tone-mapped to Rec.709!).
+                        ToneMapKind tk = ToneMapKindForProfile(color.activeProfile);
+                        if (tk != ToneMapKind::None) {
+                            ApplyRec709Conversion(r, g, b, tk);
+                        }
                     }
                     if (hasLut) {
                         float lr, lg, lb;

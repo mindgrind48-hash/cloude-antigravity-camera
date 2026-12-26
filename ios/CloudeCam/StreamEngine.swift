@@ -9,20 +9,39 @@ final class StreamEngine: ObservableObject {
     @Published var connected = false
 
     // Performance & workflow modes
+    @Published var pcOffload = false {
+        didSet {
+            guard pcOffload != oldValue, !suppress else { return }
+            effects.update { $0.pcOffload = self.pcOffload }
+            if pcOffload {
+                status = "PC Offload ON (zero phone GPU effects — locked FPS!)"
+            }
+            reconfigure()
+            sendState()
+        }
+    }
     @Published var lowestLatency = false {
         didSet {
-            guard lowestLatency != oldValue else { return }
+            guard lowestLatency != oldValue, !suppress else { return }
             effects.update { $0.lowestLatency = self.lowestLatency }
             if lowestLatency {
+                suppress = true
                 stabilization = 0
                 rawPassthrough = false
+                toneMapLog = false
+                cinematic = false
+                retouchEnabled = false
+                background = .none
+                if colorProfile != .srgb { colorProfile = .srgb }
+                suppress = false
+                status = "Lowest Latency ON (8-bit sRGB, effects/stab/Cinematic off)"
             }
             reconfigure()
         }
     }
     @Published var colorProfile: ColorProfile = .srgb {
         didSet {
-            guard colorProfile != oldValue else { return }
+            guard colorProfile != oldValue, !suppress else { return }
             if colorProfile.is10Bit && codec == .h264 {
                 suppress = true; codec = .hevc; suppress = false
             }
@@ -30,23 +49,47 @@ final class StreamEngine: ObservableObject {
             reconfigure()
         }
     }
-    /// True = send untouched 10-bit Log/HLG/DV for external grading; False = apply native grade/LUT/retouch on phone.
+    /// True = send untouched 10-bit Log/HLG for external grading; False = apply native grade/LUT/retouch on phone.
+    /// NOTE: Does NOT downgrade 10-bit capture or HEVC Main10 encoding!
     @Published var rawPassthrough = false {
         didSet {
-            guard rawPassthrough != oldValue else { return }
+            guard rawPassthrough != oldValue, !suppress else { return }
             updateEffectsColorFlags()
-            reconfigure()
+            reconfigureEncoder()
+            sendState()
         }
     }
-    @Published var toneMapLog = true {
-        didSet { effects.update { $0.toneMapLog = self.toneMapLog && (self.colorProfile == .log || self.colorProfile == .log2) } }
+    @Published var toneMapLog = false {
+        didSet {
+            guard toneMapLog != oldValue, !suppress else { return }
+            updateEffectsColorFlags()
+            reconfigureEncoder()
+            sendState()
+        }
     }
+    @Published var availableProfiles: [ColorProfile] = [.srgb]
+    @Published var colorProfileNotes: [String: String] = [:]
+    @Published var colorDebug = ""
+    @Published var cinematicSupported = true
+    @Published var lastConfigError = ""
 
-    // Capture format
-    @Published var lens: Lens = .backWide { didSet { if lens != oldValue { lensOrCinematicChanged() } } }
-    @Published var cinematic = false { didSet { if cinematic != oldValue { lensOrCinematicChanged() } } }
-    @Published var mode = VideoMode(width: 1920, height: 1080) { didSet { if mode != oldValue { modeChanged() } } }
-    @Published var fps = 30 { didSet { if fps != oldValue { reconfigure() } } }
+    // Capture format — DEFAULT: Back Main camera, 4K (3840x2160), 30 fps, Cinematic ON (f/2.0)
+    @Published var lens: Lens = .backWide { didSet { if lens != oldValue && !suppress { lensOrCinematicChanged() } } }
+    @Published var cinematic = true {
+        didSet {
+            guard cinematic != oldValue, !suppress else { return }
+            if cinematic {
+                suppress = true
+                if lowestLatency { lowestLatency = false }
+                manualFocus = false
+                centerStage = false
+                suppress = false
+            }
+            lensOrCinematicChanged()
+        }
+    }
+    @Published var mode = VideoMode(width: 3840, height: 2160) { didSet { if mode != oldValue && !suppress { modeChanged() } } }
+    @Published var fps = 30 { didSet { if fps != oldValue && !suppress { reconfigure() } } }
     @Published var options: [ModeOption] = []
     @Published var crop = 0 { didSet { if crop != oldValue { camera.setCrop(crop) } } }
     /// 0 = Auto (Horizon via RotationCoordinator), 1 = 0°, 2 = 90°, 3 = 180°, 4 = 270°
@@ -121,6 +164,8 @@ final class StreamEngine: ObservableObject {
     @Published var retouchUnderEye = 0.25 { didSet { effects.update { $0.retouchUnderEye = self.retouchUnderEye } } }
     @Published var retouchEyeClarity = 0.35 { didSet { effects.update { $0.retouchEyeClarity = self.retouchEyeClarity } } }
     @Published var retouchTeeth = 0.25 { didSet { effects.update { $0.retouchTeeth = self.retouchTeeth } } }
+    @Published var retouchGlow = 0.0 { didSet { effects.update { $0.retouchGlow = self.retouchGlow } } }
+    @Published var retouchWarmth = 0.0 { didSet { effects.update { $0.retouchWarmth = self.retouchWarmth } } }
 
     // Blackmagic monitoring HUD guides (phone overlay only)
     @Published var showGrid = false
@@ -169,15 +214,27 @@ final class StreamEngine: ObservableObject {
     private let countLock = NSLock()
     private var capCount = 0, encCount = 0, dropCount = 0
     private var droppedFps = 0, capFps = 0, encFps = 0
+    private var audioTxPackets: UInt64 = 0
+    private var micPermissionDenied = false
     private var encW = 0, encH = 0
     private var active10Bit = false
+    private var configInFlight = false
+    private var configDirty = false
+    private var confirmedColor: ColorProfile = .srgb
+    private var standardHDRActive = false
+    private var hdrUsesP3 = false
 
     var addresses: [String] { TransportServer.localIPv4Addresses() }
     var fpsOptions: [Int] { options.first(where: { $0.mode == mode })?.fps ?? [30] }
 
     init() {
         startAutoDim()
-        encoder.onError = { [weak self] msg in DispatchQueue.main.async { self?.status = msg } }
+        encoder.onError = { [weak self] msg in DispatchQueue.main.async { self?.status = msg; self?.lastConfigError = msg } }
+        encoder.onFormatMismatch = { [weak self] w, h, _ in
+            guard let self else { return }
+            self.countLock.lock(); self.encW = w; self.encH = h; self.countLock.unlock()
+            DispatchQueue.main.async { self.reconfigureEncoder() }
+        }
         encoder.onFrame = { [weak self] data, isKey, pts in
             guard let self else { return }
             self.countLock.lock(); self.encCount += 1; self.countLock.unlock()
@@ -190,7 +247,9 @@ final class StreamEngine: ObservableObject {
         }
         audio.onAudio = { [weak self] pcm, sr, ch, pts in
             guard let self, self.server.isConnected else { return }
-            self.server.send(makeAudioPacket(pcm16: pcm, sampleRate: sr, channels: ch, ptsUs: pts), droppable: true)
+            if self.server.send(makeAudioPacket(pcm16: pcm, sampleRate: sr, channels: ch, ptsUs: pts), droppable: true) {
+                self.countLock.lock(); self.audioTxPackets &+= 1; self.countLock.unlock()
+            }
         }
         audio.onDevicesChanged = { [weak self] in self?.refreshAudioLists(); self?.sendState() }
         camera.onNeedReconfigure = { [weak self] in self?.reconfigure() }
@@ -201,20 +260,26 @@ final class StreamEngine: ObservableObject {
             self?.localRecordNote = note
             self?.sendState()
         }
-        camera.onFrame = { [weak self] pb, pts in
+        effects.onOutput = { [weak self] out, pts in
             guard let self, self.server.isConnected else { return }
-            self.countLock.lock(); self.capCount += 1; self.countLock.unlock()
-            let out = self.effects.process(pb, fps: self.fps)
             let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
             self.countLock.lock()
-            let changed = (w != self.encW || h != self.encH)
+            let busy = self.configInFlight
+            let changed = (!busy && (w != self.encW || h != self.encH))
             if changed { self.encW = w; self.encH = h }
             self.countLock.unlock()
+            if busy { return }
             if changed {
                 DispatchQueue.main.async { self.reconfigureEncoder() }
                 return
             }
             self.encoder.encode(out, pts: pts)
+        }
+        camera.onFrame = { [weak self] pb, pts in
+            guard let self, self.server.isConnected else { return }
+            self.countLock.lock(); self.capCount += 1; self.countLock.unlock()
+            // Stage 1 is now 100% NON-BLOCKING: zero-copy bypass or 1-slot async GPU mailbox!
+            self.effects.submit(pb, pts: pts, fps: self.fps)
         }
         camera.onHardwareZoom = { [weak self] v in
             guard let self else { return }
@@ -268,7 +333,7 @@ final class StreamEngine: ObservableObject {
             .sink { [weak self] _ in
                 guard let self, !self.statePending else { return }
                 self.statePending = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.statePending = false; self.sendState() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.statePending = false; self.sendState() }
             }.store(in: &bag)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -304,13 +369,17 @@ final class StreamEngine: ObservableObject {
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
-                self.audio.requestAccess { _ in
-                    self.audio.start()
+                self.audio.requestAccess { ok in
+                    self.micPermissionDenied = !ok
+                    if ok {
+                        self.audio.start()
+                    }
                     self.refreshAudioLists()
+                    self.sendState()
                 }
                 self.server.start()
                 self.started = true
-                self.refreshOptions()
+                self.applyStartupDefaults()
                 self.reconfigure()
                 self.status = "Waiting for PC"
             } else {
@@ -350,11 +419,44 @@ final class StreamEngine: ObservableObject {
 
     private func updateEffectsColorFlags() {
         effects.update {
+            $0.pcOffload = self.pcOffload
             $0.rawPassthrough = self.rawPassthrough
             $0.lowestLatency = self.lowestLatency
-            $0.output10Bit = (!self.lowestLatency && self.rawPassthrough && self.colorProfile.is10Bit)
-            $0.toneMapLog = self.toneMapLog && (self.colorProfile == .log || self.colorProfile == .log2)
+            // Capture/encoder 10-bit depth is independent of rawPassthrough!
+            $0.output10Bit = self.active10Bit || (!self.lowestLatency && self.confirmedColor.is10Bit)
+            $0.activeProfile = self.confirmedColor
+            $0.toneMapToRec709 = self.toneMapLog && !self.pcOffload && CaptureCapabilityRules.needsRec709Conversion(self.confirmedColor)
         }
+    }
+
+    private func refreshColorCapabilities() {
+        let caps = camera.colorCapabilities(
+            lens: lens, mode: mode, fps: fps,
+            cinematic: cinematic, lowestLatency: lowestLatency
+        )
+        availableProfiles = caps.profiles
+        colorProfileNotes = caps.notes
+        colorDebug = camera.colorSpaceDebugSummary(lens: lens, cinematic: cinematic)
+        cinematicSupported = camera.cinematicSupported(for: lens)
+    }
+
+    /// Picks Back Main 4K@30 Cinematic when supported, falling back cleanly:
+    /// Main 4K@30 Cinematic -> Main 1080p@30 Cinematic -> Main 4K@30 Standard -> Main 1080p@30 Standard.
+    private func applyStartupDefaults() {
+        let cinOpts = CameraController.availableModes(lens: .backWide, cinematic: true)
+        let stdOpts = CameraController.availableModes(lens: .backWide, cinematic: false)
+        let choice = CaptureCapabilityRules.resolveStartupDefault(
+            cinematicModes: cinOpts.map { ($0.mode.width, $0.mode.height, $0.fps) },
+            standardModes: stdOpts.map { ($0.mode.width, $0.mode.height, $0.fps) }
+        )
+        suppress = true
+        lens = .backWide
+        cinematic = choice.cinematic
+        mode = VideoMode(width: choice.width, height: choice.height)
+        fps = choice.fps
+        aperture = 2.0
+        suppress = false
+        refreshOptions()
     }
 
     private func refreshOptions() {
@@ -368,6 +470,7 @@ final class StreamEngine: ObservableObject {
         }
         if !fpsOptions.contains(fps) { fps = fpsOptions.contains(30) ? 30 : (fpsOptions.first ?? 30) }
         suppress = false
+        refreshColorCapabilities()
     }
 
     private func lensOrCinematicChanged() {
@@ -383,41 +486,93 @@ final class StreamEngine: ObservableObject {
         if !fpsOptions.contains(fps) {
             suppress = true; fps = fpsOptions.contains(30) ? 30 : (fpsOptions.first ?? 30); suppress = false
         }
+        refreshColorCapabilities()
         reconfigure()
     }
 
+    /// Serialized, coalescing configuration transaction: prevents overlapping AVCaptureSession or encoder changes.
     private func reconfigure() {
         guard started, !suppress else { return }
+        if configInFlight {
+            configDirty = true
+            return
+        }
+        configInFlight = true
+        configDirty = false
+        effects.resetTransientState()
+        refreshColorCapabilities()
+
+        let wantLens = lens
+        // When PC Offload is ON, turn OFF hardware Cinematic on iPhone so phone drops zero FPS
+        // and sends a crisp zero-delay stream; PC simulates Cinematic bokeh & retouch on RTX/CPU!
+        let wantCin = pcOffload ? false : cinematic
+        let wantMode = mode
+        let wantFps = fps
+        let wantColor = colorProfile
+        let wantRaw = pcOffload ? true : rawPassthrough
+        let wantLowLat = lowestLatency
+        let wantMirror = mirrored
+
         camera.setStabilization(Self.stabModes[max(0, min(Self.stabModes.count - 1, stabilization))].1)
         camera.setRotationMode(orientation)
         camera.prepareCrop(crop)
         camera.configure(
-            lens: lens, cinematic: cinematic, mode: mode, fps: fps,
-            colorProfile: colorProfile, rawPassthrough: rawPassthrough,
-            lowestLatency: lowestLatency, mirrored: mirrored
+            lens: wantLens, cinematic: wantCin, mode: wantMode, fps: wantFps,
+            colorProfile: wantColor, rawPassthrough: wantRaw,
+            lowestLatency: wantLowLat, mirrored: wantMirror
         ) { [weak self] r in
             guard let self else { return }
             self.cinematicActive = r.cinematicActive
             self.active10Bit = r.output10Bit
-            self.effects.update { $0.output10Bit = r.output10Bit }
+            self.confirmedColor = r.activeColor
+            self.standardHDRActive = r.standardHDRActive
+            self.hdrUsesP3 = r.hdrUsesP3
+
+            // Reset encW/encH so the first post-config frame matches cleanly without double-reconfigure!
+            self.countLock.lock(); self.encW = wantMode.width; self.encH = wantMode.height; self.countLock.unlock()
+
+            // Sync UI state to the ACTUAL confirmed profile (never silently lie!)
+            if self.colorProfile != r.activeColor && !self.lowestLatency {
+                self.suppress = true
+                self.colorProfile = r.activeColor
+                self.suppress = false
+            }
+            self.updateEffectsColorFlags()
+            self.refreshColorCapabilities()
+
             if let range = r.apertureRange {
                 self.apertureRange = Double(range.lowerBound)...Double(range.upperBound)
-                self.aperture = Double(r.apertureDefault ?? min(max(2.0, range.lowerBound), range.upperBound))
-            }
-            if self.cinematic && !r.cinematicActive && r.ok {
-                self.status = "Cinematic OFF: \(self.lens.rawValue) \(self.mode.label)@\(self.fps) [\(r.diag)]"
-            } else if r.cinematicActive {
-                self.status = "Cinematic f/\(String(format: "%.1f", self.aperture))"
+                self.aperture = Double(r.apertureDefault ?? CaptureCapabilityRules.clampedAperture(
+                    requested: 2.0, min: range.lowerBound, max: range.upperBound
+                ))
             }
             if !r.ok {
-                self.status = "\(self.lens.rawValue) can't do \(self.mode.label)@\(self.fps)"
-                return
+                self.lastConfigError = r.diag.isEmpty ? "\(wantLens.rawValue) can't do \(wantMode.label)@\(wantFps)" : r.diag
+                self.status = self.lastConfigError
+            } else {
+                self.lastConfigError = r.colorFallbackNote
+                if wantCin && !r.cinematicActive {
+                    self.status = "Cinematic OFF: \(wantLens.rawValue) \(wantMode.label)@\(wantFps) [\(r.diag)]"
+                } else if r.cinematicActive {
+                    self.status = "Cinematic f/\(String(format: "%.1f", self.aperture)) • \(r.activeColor.label)"
+                } else if !r.colorFallbackNote.isEmpty {
+                    self.status = r.colorFallbackNote
+                } else {
+                    self.status = "\(r.activeColor.label) • \(r.output10Bit ? "10-bit" : "8-bit")"
+                }
+                self.reconfigureEncoder()
+                self.camera.setZoom(CGFloat(self.zoom))
+                self.camera.setExposureBias(Float(self.exposureBias))
+                self.applyExposure(); self.applyFocus(); self.applyWB()
+                self.zoomRange = self.camera.zoomRange
             }
-            self.reconfigureEncoder()
-            self.camera.setZoom(CGFloat(self.zoom))
-            self.camera.setExposureBias(Float(self.exposureBias))
-            self.applyExposure(); self.applyFocus(); self.applyWB()
-            self.zoomRange = self.camera.zoomRange
+            self.sendState()
+
+            self.configInFlight = false
+            if self.configDirty {
+                self.configDirty = false
+                self.reconfigure()
+            }
         }
     }
 
@@ -427,23 +582,30 @@ final class StreamEngine: ObservableObject {
         let sw = encW > 0 ? encW : mode.width
         let sh = encH > 0 ? encH : mode.height
         countLock.unlock()
-        if codec == .h264 && (sw > 4096 || sh > 4096 || (rawPassthrough && colorProfile.is10Bit)) {
+        if codec == .h264 && (sw > 4096 || sh > 4096 || (!lowestLatency && confirmedColor.is10Bit)) {
             suppress = true; codec = .hevc; suppress = false
-            status = "Switched to HEVC (required for >4096px or 10-bit Log/HDR)"
+            status = "Switched to HEVC (required for >4096px or 10-bit Log/HLG)"
         }
+        let forceRec709 = toneMapLog && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)
+        let use10 = forceRec709 ? false : CaptureCapabilityRules.resolveEncoder10Bit(
+            codec: codec, colorProfile: confirmedColor,
+            lowestLatency: lowestLatency, captureIs10Bit: active10Bit
+        )
         let pixels = Double(sw * sh)
-        let bpp = codec == .hevc ? (active10Bit ? 0.07 : 0.05) : 0.09
+        let bpp = codec == .hevc ? (use10 ? 0.07 : 0.05) : 0.09
         let auto = min(140, max(6, pixels * Double(fps) * bpp / 1_000_000))
         effectiveBitrateMbps = autoBitrate ? auto : bitrateMbps
         encoder.configure(
             codec: codec, width: sw, height: sh, fps: fps,
             bitrate: Int(effectiveBitrateMbps * 1_000_000),
-            colorProfile: colorProfile, rawPassthrough: rawPassthrough,
-            lowestLatency: lowestLatency
+            colorProfile: confirmedColor, captureIs10Bit: active10Bit,
+            lowestLatency: lowestLatency, forceRec709Signaling: forceRec709,
+            hdrUsesP3: hdrUsesP3
         )
-        server.sendBudgetBytes = lowestLatency
-            ? max(200_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.2))
-            : max(400_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.4))
+        // Ultra-tight send queue budget eliminates stale multi-frame buffering!
+        server.sendBudgetBytes = (lowestLatency || pcOffload)
+            ? max(96_000, min(750_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.05)))
+            : max(140_000, min(1_200_000, Int(effectiveBitrateMbps * 1_000_000 / 8 * 0.10)))
         sendHello()
     }
 
@@ -451,6 +613,7 @@ final class StreamEngine: ObservableObject {
     private var streamH: Int { countLock.lock(); defer { countLock.unlock() }; return encH > 0 ? encH : mode.height }
 
     private func sendHello() {
+        let alreadyRec709 = toneMapLog && !pcOffload && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)
         let d: [String: Any] = [
             "v": 2,
             "name": UIDevice.current.name,
@@ -459,8 +622,16 @@ final class StreamEngine: ObservableObject {
             "fps": fps,
             "codec": codec.wire,
             "bitDepth": encoder.is10Bit ? 10 : 8,
-            "colorProfile": colorProfile.rawValue,
-            "rawPass": rawPassthrough,
+            // CRITICAL: Report "srgb" wire profile when phone already converted HDR/Log -> Rec.709
+            // so Windows NEVER applies a second Rec.709 tone-map pass!
+            "colorProfile": alreadyRec709 ? "srgb" : confirmedColor.rawValue,
+            "sourceProfile": confirmedColor.rawValue,
+            "toneMappedOnPhone": alreadyRec709,
+            "pcOffload": pcOffload,
+            "colorActive": camera.activeColorName,
+            "standardHDR": standardHDRActive,
+            "cinematic": cinematicActive,
+            "rawPass": rawPassthrough || pcOffload,
             "audioRate": Int(audio.activeRate),
             "audioCh": Int(audio.activeChannels)
         ]
@@ -482,14 +653,21 @@ final class StreamEngine: ObservableObject {
         if manualWB { camera.setManualWhiteBalance(kelvin: Float(kelvin)) } else { camera.setAutoWhiteBalance() }
     }
 
+    private static var activeScreen: UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.screen
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen
+    }
+
     private func setDim(_ on: Bool) {
         if on {
             if !isBrightnessZeroed {
-                let cur = UIScreen.main.brightness
+                let cur = Self.activeScreen?.brightness ?? 0.5
                 if cur > 0.05 { savedBrightness = cur }
                 isBrightnessZeroed = true
             }
-            UIScreen.main.brightness = 0
+            Self.activeScreen?.brightness = 0
         } else {
             restoreBrightnessTemporarily()
         }
@@ -498,19 +676,24 @@ final class StreamEngine: ObservableObject {
     private func restoreBrightnessTemporarily() {
         guard isBrightnessZeroed else { return }
         isBrightnessZeroed = false
-        UIScreen.main.brightness = max(0.1, savedBrightness)
+        Self.activeScreen?.brightness = max(0.1, savedBrightness)
     }
 
     func resetDefaults() {
-        lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = true
+        suppress = true
+        pcOffload = false; lowestLatency = false; colorProfile = .srgb; rawPassthrough = false; toneMapLog = false
         zoom = 1; exposureBias = 0; manualExposure = false; manualFocus = false; manualWB = false
         lockExposure = false; lockFocus = false; torchPct = 0
         background = .none; brightness = 0; saturation = 1; contrast = 1; sharpness = 0; vignette = 0; lutIntensity = 1
         retouchEnabled = false; retouchSmooth = 0.45; retouchTexture = 0.65; retouchShine = 0.35
-        retouchUnderEye = 0.25; retouchEyeClarity = 0.35; retouchTeeth = 0.25
+        retouchUnderEye = 0.25; retouchEyeClarity = 0.35; retouchTeeth = 0.25; retouchGlow = 0.0; retouchWarmth = 0.0
         stabilization = 0; lowLightBoost = true; centerStage = false
         orientation = 0; crop = 0; mirrored = false; dimScreen = false
         audioMuted = false; audioGain = 1.0; audioHPF = false; audioVoiceIso = false
+        suppress = false
+        applyStartupDefaults()
+        updateEffectsColorFlags()
+        reconfigure()
     }
 
     func tapFocus(_ normalized: CGPoint) { camera.focus(at: normalized, cinematic: cinematicActive) }
@@ -548,8 +731,14 @@ final class StreamEngine: ObservableObject {
         let n = num(v)
         let b = (n ?? 0) != 0
         switch key {
+        case "pcOffload": pcOffload = b
         case "lowestLatency": lowestLatency = b
-        case "colorProfile": if let s = v as? String, let cp = ColorProfile(rawValue: s) { colorProfile = cp }
+        case "colorProfile":
+            if let s = v as? String {
+                let parsed = ColorProfile.fromWire(s)
+                if let note = parsed.note { lastConfigError = note; status = note }
+                colorProfile = parsed.profile
+            }
         case "rawPass": rawPassthrough = b
         case "toneMapLog": toneMapLog = b
         case "lens": if let s = v as? String, let l = Lens(rawValue: s) { lens = l }
@@ -594,6 +783,8 @@ final class StreamEngine: ObservableObject {
         case "retouchUnderEye": if let n { retouchUnderEye = max(0, min(1, n)) }
         case "retouchEye": if let n { retouchEyeClarity = max(0, min(1, n)) }
         case "retouchTeeth": if let n { retouchTeeth = max(0, min(1, n)) }
+        case "retouchGlow": if let n { retouchGlow = max(0, min(1, n)) }
+        case "retouchWarmth": if let n { retouchWarmth = max(-1, min(1, n)) }
         case "audioEnabled": audioEnabled = b
         case "audioMuted": audioMuted = b
         case "audioGain": if let n { audioGain = max(0, min(4, n)) }
@@ -615,15 +806,25 @@ final class StreamEngine: ObservableObject {
         countLock.unlock()
         let availLenses = Lens.allCases.filter { $0.device(cinematic: cinematic) != nil }.map(\.rawValue)
         let d: [String: Any] = [
+            "pcOffload": pcOffload,
+            "renderMs": effects.lastRenderMs,
+            "mailboxDrop": effects.droppedByMailbox,
             "lowestLatency": lowestLatency,
-            "colorProfile": colorProfile.rawValue,
-            "colorProfiles": camera.availableColorProfiles,
+            "colorProfile": confirmedColor.rawValue,
+            "colorProfiles": availableProfiles.map(\.rawValue),
+            "colorProfileNotes": colorProfileNotes,
+            "colorDebug": colorDebug,
             "colorActive": camera.activeColorName,
+            "standardHDR": standardHDRActive,
+            "standardHDRSupported": availableProfiles.contains(.hdr),
             "rawPass": rawPassthrough,
             "toneMapLog": toneMapLog,
+            "toneMappedOnPhone": (toneMapLog && !rawPassthrough && !lowestLatency && CaptureCapabilityRules.needsRec709Conversion(confirmedColor)),
             "bitDepth": encoder.is10Bit ? 10 : 8,
             "lens": lens.rawValue, "lenses": availLenses,
             "cinematic": cinematic, "cinematicActive": cinematicActive,
+            "cinematicSupported": cinematicSupported,
+            "lastConfigError": lastConfigError,
             "mode": mode.id, "modes": options.map { $0.mode.id }, "modeLabels": options.map { $0.mode.label },
             "fps": fps, "fpsOptions": fpsOptions,
             "codec": codec.rawValue, "autoBitrate": autoBitrate, "bitrate": bitrateMbps, "effBitrate": effectiveBitrateMbps,
@@ -643,9 +844,15 @@ final class StreamEngine: ObservableObject {
             "retouch": retouchEnabled, "retouchSmooth": retouchSmooth, "retouchTexture": retouchTexture,
             "retouchShine": retouchShine, "retouchUnderEye": retouchUnderEye,
             "retouchEye": retouchEyeClarity, "retouchTeeth": retouchTeeth,
+            "retouchGlow": retouchGlow, "retouchWarmth": retouchWarmth,
             "audioEnabled": audioEnabled, "audioMuted": audioMuted, "audioGain": audioGain,
             "audioHPF": audioHPF, "audioVoiceIso": audioVoiceIso,
             "audioRate": Int(audioSampleRate), "audioChMode": audioChannelMode,
+            "audioRunning": audio.isRunning,
+            "audioActiveMic": audio.activeInputName,
+            "audioStatus": micPermissionDenied ? "Mic permission denied (iPhone Settings > CloudeCam)" : audio.statusMessage,
+            "audioPackets": Int(audio.packetsCaptured),
+            "metalRetouch": effects.metalRetouchActive,
             "micUID": selectedMicUID, "micUIDs": micOptions.map(\.uid), "micNames": micOptions.map(\.name),
             "micSource": selectedDataSource, "micSources": micDataSources,
             "micPolar": selectedPolar, "micPolars": micPolars,

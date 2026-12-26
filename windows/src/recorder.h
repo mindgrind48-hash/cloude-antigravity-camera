@@ -50,7 +50,15 @@ public:
             rgba[i * 4 + 2] = (uint8_t)(p & 255);
             rgba[i * 4 + 3] = 255;
         }
-        bool ok = stbi_write_png(fn, w, h, 4, rgba.data(), w * 4) != 0;
+        bool ok = false;
+        FILE* fp = _wfopen(js::Utf8ToWide(fn).c_str(), L"wb");
+        if (fp) {
+            auto writeCb = [](void* ctx, void* data, int size) {
+                fwrite(data, 1, (size_t)size, (FILE*)ctx);
+            };
+            ok = stbi_write_png_to_func(writeCb, fp, w, h, 4, rgba.data(), w * 4) != 0;
+            fclose(fp);
+        }
         if (ok) outPath = fn;
         return ok;
     }
