@@ -361,6 +361,9 @@ final class CameraManager: NSObject, ObservableObject {
                 if selectedMode.recordsVideo || selectedMode == .portrait {
                     self.rawCaptureEnabled = false
                 }
+                if selectedMode.recordsVideo {
+                    self.livePhotoEnabled = false
+                }
                 if mode == .cinematic && selectedMode != .cinematic {
                     self.errorMessage = "Cinematic capture is not supported by the active camera."
                 }
@@ -588,6 +591,9 @@ final class CameraManager: NSObject, ObservableObject {
                     self.captureMode = .video
                 } else if self.captureMode == .portrait && !portraitAvailable {
                     self.captureMode = .photo
+                }
+                if self.captureMode.recordsVideo {
+                    self.livePhotoEnabled = false
                 }
                 self.refreshZoomPresets(for: newDevice)
                 self.updateRotationCoordinator()
@@ -934,6 +940,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         if let error {
+            try? FileManager.default.removeItem(at: outputFileURL)
             DispatchQueue.main.async {
                 self.errorMessage = "Live Photo video could not be processed: \(error.localizedDescription)"
             }
