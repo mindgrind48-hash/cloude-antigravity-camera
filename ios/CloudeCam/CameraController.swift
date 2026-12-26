@@ -349,6 +349,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
 
             var cfgErr: NSError?
+            var fmtFailErr: NSError?
             var actualColor: ColorProfile = .srgb
             var stdHDRActive = false
             var hdrUsesP3 = false
@@ -402,7 +403,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     dev.activeVideoMaxFrameDuration = dur
                 }, &stepErr)
                 if !fmtOk {
-                    cfgErr = stepErr
+                    fmtFailErr = stepErr
                     self.session.commitConfiguration()
                     return
                 }
@@ -553,8 +554,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 self.session.commitConfiguration()
             }, &cfgErr)
 
-            if !cfgOk || self.input !== newInput {
-                let errMsg = cfgErr?.localizedDescription ?? "AVCaptureSession configuration failed"
+            if !cfgOk || fmtFailErr != nil || self.input !== newInput {
+                let errMsg = fmtFailErr?.localizedDescription ?? cfgErr?.localizedDescription ?? "AVCaptureSession configuration failed"
                 rollback(reason: errMsg)
                 finish(Result(ok: false, cinematicActive: false, activeColor: oldActiveColor, diag: errMsg))
                 return
