@@ -11,7 +11,7 @@ This is a separate iOS app target in `ios-native/`. It does not replace or edit 
 - Photo capture saved to Photos.
 - Video recording with microphone audio when permission is granted, saved to Photos.
 - Device-supported zoom presets, flash, tap-to-focus, exposure compensation, grid overlay.
-- Depth-data capture enabled when the active camera/output supports it.
+- Depth-data and Portrait Effects matte delivery enabled only when the active camera/output supports them; Portrait mode requests the matte with the still photo.
 - Native Cinematic video capture on iOS 26+ when the active camera input reports support, including a real simulated-aperture control.
 
 ## Hardware-specific limits
@@ -27,7 +27,7 @@ The GitHub Actions workflow in `.github/workflows/gem-camera-native.yml` generat
 ## Next milestones
 
 1. Verify live preview orientation, front-camera mirroring, and photo framing on the physical iPhone 17 Pro Max.
-2. Add full native-style mode coverage: Portrait/depth, Slo-mo, Time-lapse and Panorama, each gated by runtime capability. Cinematic is now implemented through the iOS 26+ AVFoundation capture-input API and remains capability-gated.
+2. Add Slo-mo, Time-lapse and Panorama, each gated by runtime capability. Portrait still capture now requests Apple's Portrait Effects matte and depth data when supported. Cinematic is implemented through the iOS 26+ AVFoundation capture-input API and remains capability-gated.
 3. Add Pro controls: shutter speed, ISO, white balance, focus distance, histogram and RAW/ProRAW where supported.
 4. Add Photographic Styles, Live Photo, macro, night capture, manual format/FPS selection, and a polished settings panel.
 5. Add automated device-side capture tests and compare the saved image/video geometry against the viewfinder.
