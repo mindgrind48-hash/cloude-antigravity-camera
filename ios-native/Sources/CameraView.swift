@@ -216,7 +216,7 @@ struct CameraView: View {
     }
 
     private var exposureControl: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 10) {
             HStack {
                 Image(systemName: "sun.max")
                 Slider(
@@ -236,7 +236,118 @@ struct CameraView: View {
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .tracking(1.2)
                 .foregroundStyle(.white.opacity(0.8))
+
+            Toggle(isOn: Binding(
+                get: { camera.manualExposureEnabled },
+                set: { camera.setManualExposureEnabled($0) }
+            )) {
+                Text("MANUAL ISO / SHUTTER")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .tracking(0.8)
+            }
+            .disabled(!camera.manualExposureSupported)
+            .tint(.yellow)
+
+            if camera.manualExposureEnabled {
+                VStack(spacing: 5) {
+                    HStack {
+                        Text("ISO")
+                        Spacer()
+                        Text("\(Int(camera.manualISO.rounded()))")
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    Slider(
+                        value: Binding(
+                            get: { Double(camera.manualISO) },
+                            set: {
+                                camera.setManualExposure(
+                                    iso: Float($0),
+                                    shutterSeconds: camera.manualShutterSeconds
+                                )
+                            }
+                        ),
+                        in: Double(camera.manualISORange.lowerBound)...Double(camera.manualISORange.upperBound)
+                    )
+                    .tint(.yellow)
+
+                    HStack {
+                        Text("SHUTTER")
+                        Spacer()
+                        Text(shutterLabel(camera.manualShutterSeconds))
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    Slider(
+                        value: Binding(
+                            get: { shutterProgress(camera.manualShutterSeconds) },
+                            set: {
+                                camera.setManualExposure(
+                                    iso: camera.manualISO,
+                                    shutterSeconds: shutterSeconds(for: $0)
+                                )
+                            }
+                        ),
+                        in: 0...1
+                    )
+                    .tint(.yellow)
+                }
+                .foregroundStyle(.white.opacity(0.92))
+            }
+
+            Toggle(isOn: Binding(
+                get: { camera.manualFocusEnabled },
+                set: { camera.setManualFocusEnabled($0) }
+            )) {
+                Text("MANUAL FOCUS")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .tracking(0.8)
+            }
+            .disabled(!camera.manualFocusSupported)
+            .tint(.yellow)
+
+            if camera.manualFocusEnabled {
+                HStack(spacing: 8) {
+                    Text("NEAR")
+                    Slider(
+                        value: Binding(
+                            get: { Double(camera.manualFocusPosition) },
+                            set: { camera.setManualFocusPosition(Float($0)) }
+                        ),
+                        in: 0...1
+                    )
+                    .tint(.yellow)
+                    Text("FAR")
+                }
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+            }
         }
+        .foregroundStyle(.white)
+    }
+
+    private func shutterProgress(_ seconds: Double) -> Double {
+        let range = camera.manualShutterRange
+        let lower = max(range.lowerBound, 0.000001)
+        let upper = max(range.upperBound, lower)
+        guard upper > lower else { return 0 }
+        return min(max(log(max(seconds, lower) / lower) / log(upper / lower), 0), 1)
+    }
+
+    private func shutterSeconds(for progress: Double) -> Double {
+        let range = camera.manualShutterRange
+        let lower = max(range.lowerBound, 0.000001)
+        let upper = max(range.upperBound, lower)
+        guard upper > lower else { return lower }
+        return lower * pow(upper / lower, min(max(progress, 0), 1))
+    }
+
+    private func shutterLabel(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "—" }
+        if seconds < 1 {
+            let denominator = max(Int((1 / seconds).rounded()), 1)
+            return "1/\(denominator)s"
+        }
+        return String(format: "%.1fs", seconds)
     }
 
     private var modeSelector: some View {
