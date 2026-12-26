@@ -121,6 +121,14 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.addOutput(self.photoOutput)
                 self.photoOutput.maxPhotoQualityPrioritization = .quality
                 self.photoOutput.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliverySupported
+
+                // Select the largest still-image dimensions exposed by this
+                // active camera format (48MP where the hardware supports it).
+                if let dimensions = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+                    Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+                }) {
+                    self.photoOutput.maxPhotoDimensions = dimensions
+                }
             }
 
             if self.session.canAddOutput(self.movieOutput) {
@@ -158,35 +166,38 @@ final class CameraManager: NSObject, ObservableObject {
     private func updateRotationCoordinator() {
         guard let device = activeDevice, let layer = previewLayer else { return }
 
-        previewRotationObservation = nil
-        captureRotationObservation = nil
+        previewRotationObservation?.invalidate()
+        captureRotationObservation?.invalidate()
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
 
         guard let coordinator = rotationCoordinator else { return }
 
+        // Apply both initial values before observing changes. Apple delivers
+        // these KVO updates on the main queue, so apply them synchronously.
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+        applyCaptureRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
+
         previewRotationObservation = coordinator.observe(
             \.videoRotationAngleForHorizonLevelPreview,
-            options: [.initial, .new]
-        ) { [weak layer] coordinator, _ in
-            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
-            DispatchQueue.main.async {
-                guard let connection = layer?.connection,
-                      connection.isVideoRotationAngleSupported(angle) else { return }
-                connection.videoRotationAngle = angle
-                if connection.isVideoMirroringSupported {
-                    connection.automaticallyAdjustsVideoMirroring = true
-                }
-            }
+            options: [.new]
+        ) { [weak self] coordinator, _ in
+            self?.applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
         }
 
         captureRotationObservation = coordinator.observe(
             \.videoRotationAngleForHorizonLevelCapture,
-            options: [.initial, .new]
+            options: [.new]
         ) { [weak self] coordinator, _ in
-            let angle = coordinator.videoRotationAngleForHorizonLevelCapture
-            DispatchQueue.main.async {
-                self?.applyCaptureRotation(angle)
-            }
+            self?.applyCaptureRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
+        }
+    }
+
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = true
         }
     }
 
@@ -206,6 +217,7 @@ final class CameraManager: NSObject, ObservableObject {
         let settings = AVCapturePhotoSettings()
         settings.photoQualityPrioritization = .quality
         settings.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
+        settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         if activeDevice?.hasFlash == true {
             switch flashMode {
             case .off: settings.flashMode = .off
