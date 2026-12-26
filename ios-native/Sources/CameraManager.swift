@@ -5,12 +5,18 @@ import UIKit
 
 enum CameraCaptureMode: String, CaseIterable, Identifiable {
     case photo = "PHOTO"
+    case portrait = "PORTRAIT"
     case video = "VIDEO"
     case cinematic = "CINEMATIC"
 
     var id: String { rawValue }
     
-    var recordsVideo: Bool { self != .photo }
+    var recordsVideo: Bool {
+        switch self {
+        case .photo, .portrait: return false
+        case .video, .cinematic: return true
+        }
+    }
 }
 
 enum CameraFlashMode: String, CaseIterable {
@@ -45,6 +51,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var availableZoomPresets: [Double] = [0.5, 1, 2, 4, 8]
     @Published private(set) var zoomFactor: Double = 1
     @Published private(set) var cinematicSupported = false
+    @Published private(set) var portraitSupported = false
     @Published private(set) var simulatedApertureRange: ClosedRange<Float> = 2...16
     @Published var simulatedAperture: Float = 2.8
     @Published private(set) var lastPhoto: UIImage?
@@ -127,6 +134,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.addOutput(self.photoOutput)
                 self.photoOutput.maxPhotoQualityPrioritization = .quality
                 self.photoOutput.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliverySupported
+                self.photoOutput.isPortraitEffectsMatteDeliveryEnabled =
+                    self.photoOutput.isPortraitEffectsMatteDeliverySupported
 
                 // Select the largest still-image dimensions exposed by this
                 // active camera format (48MP where the hardware supports it).
@@ -141,6 +150,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.addOutput(self.movieOutput)
             }
 
+            let portraitAvailable = self.photoOutput.isPortraitEffectsMatteDeliverySupported
             let cinematicCapability: (Bool, Float, Float, Float)
             if #available(iOS 26.0, *), input.isCinematicVideoCaptureSupported {
                 let format = device.activeFormat
@@ -159,6 +169,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.currentPosition = .back
                 self.isReady = true
                 self.cinematicSupported = cinematicCapability.0
+                self.portraitSupported = portraitAvailable
                 self.simulatedApertureRange = cinematicCapability.1...cinematicCapability.2
                 self.simulatedAperture = cinematicCapability.3
                 self.refreshZoomPresets(for: device)
@@ -323,6 +334,8 @@ final class CameraManager: NSObject, ObservableObject {
         let settings = AVCapturePhotoSettings()
         settings.photoQualityPrioritization = .quality
         settings.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
+        settings.isPortraitEffectsMatteDeliveryEnabled =
+            captureMode == .portrait && photoOutput.isPortraitEffectsMatteDeliveryEnabled
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         if activeDevice?.hasFlash == true {
             switch flashMode {
@@ -398,6 +411,10 @@ final class CameraManager: NSObject, ObservableObject {
             self.session.addInput(newInput)
             self.videoInput = newInput
             self.activeDevice = newDevice
+            self.photoOutput.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliverySupported
+            self.photoOutput.isPortraitEffectsMatteDeliveryEnabled =
+                self.photoOutput.isPortraitEffectsMatteDeliverySupported
+            let portraitAvailable = self.photoOutput.isPortraitEffectsMatteDeliverySupported
             self.session.commitConfiguration()
 
             var apertureRange: ClosedRange<Float> = 2...16
@@ -418,6 +435,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.currentPosition = newPosition
                 self.zoomFactor = 1
                 self.cinematicSupported = cinematicAvailable
+                self.portraitSupported = portraitAvailable
                 self.simulatedApertureRange = apertureRange
                 self.simulatedAperture = aperture
                 if self.captureMode == .cinematic && !keepCinematic {
