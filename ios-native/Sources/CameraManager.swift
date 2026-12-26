@@ -398,7 +398,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         if shouldCaptureLivePhoto {
             settings.livePhotoMovieFileURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("GemCamera-Live-\\(UUID().uuidString).mov")
+                .appendingPathComponent("GemCamera-Live-\(UUID().uuidString).mov")
         }
 
         isCapturingPhoto = true
@@ -722,7 +722,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      error: Error?) {
         if let error {
             DispatchQueue.main.async {
-                self.errorMessage = "Live Photo video could not be processed: \\(error.localizedDescription)"
+                self.errorMessage = "Live Photo video could not be processed: \(error.localizedDescription)"
             }
             return
         }
