@@ -10,6 +10,7 @@ final class CameraModeTests: XCTestCase {
 
     func testVideoModesRecordVideo() {
         XCTAssertFalse(CameraCaptureMode.photo.recordsVideo)
+        XCTAssertFalse(CameraCaptureMode.portrait.recordsVideo)
         XCTAssertTrue(CameraCaptureMode.video.recordsVideo)
         XCTAssertTrue(CameraCaptureMode.cinematic.recordsVideo)
     }
