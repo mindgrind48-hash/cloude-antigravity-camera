@@ -381,21 +381,6 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.session.beginConfiguration()
 
-            var keepCinematic = false
-            if #available(iOS 26.0, *) {
-                let format = newDevice.activeFormat
-                let minimum = format.minSimulatedAperture
-                let maximum = format.maxSimulatedAperture
-                keepCinematic = self.captureMode == .cinematic
-                    && newInput.isCinematicVideoCaptureSupported
-                    && minimum > 0
-                    && maximum >= minimum
-                if keepCinematic {
-                    newInput.isCinematicVideoCaptureEnabled = true
-                    newInput.simulatedAperture = min(max(self.simulatedAperture, minimum), maximum)
-                }
-            }
-
             if let oldInput = self.videoInput {
                 self.session.removeInput(oldInput)
             }
@@ -411,6 +396,21 @@ final class CameraManager: NSObject, ObservableObject {
             self.session.addInput(newInput)
             self.videoInput = newInput
             self.activeDevice = newDevice
+
+            var keepCinematic = false
+            if #available(iOS 26.0, *) {
+                let format = newDevice.activeFormat
+                let minimum = format.minSimulatedAperture
+                let maximum = format.maxSimulatedAperture
+                keepCinematic = self.captureMode == .cinematic
+                    && newInput.isCinematicVideoCaptureSupported
+                    && minimum > 0
+                    && maximum >= minimum
+                if keepCinematic {
+                    newInput.isCinematicVideoCaptureEnabled = true
+                    newInput.simulatedAperture = min(max(self.simulatedAperture, minimum), maximum)
+                }
+            }
             self.photoOutput.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliverySupported
             self.photoOutput.isPortraitEffectsMatteDeliveryEnabled =
                 self.photoOutput.isPortraitEffectsMatteDeliverySupported
@@ -440,6 +440,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.simulatedAperture = aperture
                 if self.captureMode == .cinematic && !keepCinematic {
                     self.captureMode = .video
+                } else if self.captureMode == .portrait && !portraitAvailable {
+                    self.captureMode = .photo
                 }
                 self.refreshZoomPresets(for: newDevice)
                 self.updateRotationCoordinator()
