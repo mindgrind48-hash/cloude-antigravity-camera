@@ -530,48 +530,49 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func setZoom(_ factor: Double) {
-        guard let device = activeDevice else { return }
-        let target = min(max(factor, Double(device.minAvailableVideoZoomFactor)),
-                         Double(device.activeFormat.videoMaxZoomFactor))
         sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            let target = min(max(factor, Double(device.minAvailableVideoZoomFactor)),
+                             Double(device.activeFormat.videoMaxZoomFactor))
             do {
                 try device.lockForConfiguration()
                 device.videoZoomFactor = CGFloat(target)
                 device.unlockForConfiguration()
                 DispatchQueue.main.async {
-                    self?.zoomFactor = target
+                    self.zoomFactor = target
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.errorMessage = "Zoom could not be changed: \(error.localizedDescription)"
+                    self.errorMessage = "Zoom could not be changed: \(error.localizedDescription)"
                 }
             }
         }
     }
 
     func setExposure(_ bias: Float) {
-        guard let device = activeDevice else { return }
-        let value = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
         sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            let value = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
             do {
                 try device.lockForConfiguration()
                 device.setExposureTargetBias(value)
                 device.unlockForConfiguration()
                 DispatchQueue.main.async {
-                    self?.exposureBias = value
+                    self.exposureBias = value
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.errorMessage = "Exposure could not be changed."
+                    self.errorMessage = "Exposure could not be changed."
                 }
             }
         }
     }
 
     func focus(at layerPoint: CGPoint) {
-        guard let device = activeDevice, let layer = previewLayer else { return }
+        guard let layer = previewLayer else { return }
         let point = layer.captureDevicePointConverted(fromLayerPoint: layerPoint)
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
             do {
                 try device.lockForConfiguration()
                 if device.isFocusPointOfInterestSupported {
