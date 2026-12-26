@@ -1,0 +1,77 @@
+name: Gem Camera Native iOS
+
+on:
+  push:
+    branches:
+      - native-camera-rebuild
+    paths:
+      - "ios-native/**"
+      - ".github/workflows/gem-camera-native.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-native
+        run: xcodegen generate --spec project.yml
+
+      - name: Build for iOS Simulator
+        run: |
+          xcodebuild \
+            -project ios-native/GemCameraNative.xcodeproj \
+            -scheme GemCameraNative \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Run unit tests
+        run: |
+          xcodebuild \
+            -project ios-native/GemCameraNative.xcodeproj \
+            -scheme GemCameraNative \
+            -sdk iphonesimulator \
+            -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Archive for iOS device
+        run: |
+          xcodebuild \
+            -project ios-native/GemCameraNative.xcodeproj \
+            -scheme GemCameraNative \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/GemCameraNative.xcarchive" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            archive
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$RUNNER_TEMP/GemCameraNative.xcarchive/Products/Applications/GemCameraNative.app" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/GemCameraNative-unsigned.ipa"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GemCameraNative-iOS
+          path: |
+            GemCameraNative-unsigned.ipa
+          if-no-files-found: error
