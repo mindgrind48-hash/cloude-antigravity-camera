@@ -374,6 +374,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             let cfgOk = CloudeTryObjC({
                 self.session.beginConfiguration()
                 self.session.sessionPreset = .inputPriority
+                // CRITICAL FIX: Stop AVCaptureSession from hijacking/resetting AVAudioSession underneath AVAudioEngine!
+                self.session.automaticallyConfiguresApplicationAudioSession = false
                 if let old = oldInput { self.session.removeInput(old) }
                 guard self.session.canAddInput(newInput) else {
                     if let old = oldInput, self.session.canAddInput(old) { self.session.addInput(old) }
@@ -528,7 +530,10 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let p8  = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 let chosenPix: OSType = (want10Bit && availPix.contains(p10)) ? p10 : p8
                 actual10Bit = (chosenPix == p10)
-                self.output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: chosenPix]
+                self.output.videoSettings = [
+                    kCVPixelBufferPixelFormatTypeKey as String: chosenPix,
+                    kCVPixelBufferMetalCompatibilityKey as String: true
+                ]
 
                 // Step 3: Cinematic mode (with metadata output validation).
                 if cinematic && fmt.isCinematicVideoCaptureSupported {

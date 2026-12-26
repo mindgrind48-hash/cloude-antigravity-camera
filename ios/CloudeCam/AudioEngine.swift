@@ -8,13 +8,17 @@ struct AudioInputOption: Identifiable, Hashable {
     var id: String { uid }
 }
 
-/// Blackmagic-grade microphone selector & audio capture engine.
-/// Supports built-in mics (Bottom/Front/Back), USB-C/Lightning external mics, Bluetooth/AirPods,
-/// polar patterns, sample rate (44.1 / 48 kHz), Mono/Stereo/Dual-Mono, gain, 80Hz HPF,
-/// voice isolation / raw measurement mode, live VU/PPM metering, and PCM streaming to PC.
+/// Reliable Blackmagic-grade microphone selector & audio capture engine.
+/// Fixes from Round 5 root-cause audit:
+/// 1. Pairs with `AVCaptureSession.automaticallyConfiguresApplicationAudioSession = false` so
+///    the camera NEVER hijacks or resets AVAudioSession underneath AVAudioEngine!
+/// 2. Removes output-only `.allowBluetoothA2DP` from capture category options (uses `.allowBluetoothHFP`).
+/// 3. Uses `.videoRecording` mode (compatible across built-in, USB-C, Lightning & BT mics; switches
+///    to `.voiceChat` only when Voice Isolation is enabled).
+/// 4. Observes `AVAudioEngineConfigurationChange` and auto-rebuilds the tap on route switches.
+/// 5. Exposes explicit `statusMessage`, `isRunning`, and `packetsCaptured` telemetry.
 final class AudioEngine {
     var onAudio: ((Data, UInt32, UInt16, UInt64) -> Void)?
-    var onSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onDevicesChanged: (() -> Void)?
 
     private let engine = AVAudioEngine()
@@ -22,7 +26,8 @@ final class AudioEngine {
     private let lock = NSLock()
     private var started = false
     private var tapInstalled = false
-    private var observerInstalled = false
+    private var observersInstalled = false
+    private var reconfiguring = false
     private var hpStateL: Float = 0, hpPrevL: Float = 0
     private var hpStateR: Float = 0, hpPrevR: Float = 0
     private var startTime: UInt64 = 0
@@ -30,25 +35,32 @@ final class AudioEngine {
     // Settings
     var enabled = true
     var muted = false
-    var gain: Float = 1.0            // 0.0 ... 4.0 linear (up to +12 dB)
-    var highPass = false             // 80 Hz rumble filter
-    var voiceIsolation = false       // false = raw measurement mode
+    var gain: Float = 1.0
+    var highPass = false
+    var voiceIsolation = false
     var targetSampleRate: Double = 48000
-    var channelMode = 0              // 0 Mono, 1 Stereo, 2 Dual Mono
+    var channelMode = 0 // 0 Mono, 1 Stereo, 2 Dual Mono
     var selectedInputUID = ""
     var selectedDataSource = ""
     var selectedPolarPattern = ""
 
-    // Live meters (dBFS: -60 ... 0)
-    private var _peakL: Float = -60
-    private var _peakR: Float = -60
-    private var _rmsL: Float = -60
-    private var _rmsR: Float = -60
+    // Telemetry
+    private var _peakL: Float = -60, _peakR: Float = -60
+    private var _rmsL: Float = -60, _rmsR: Float = -60
+    private var _packetsCaptured: UInt64 = 0
+    private var _statusMessage = "Initializing mic..."
 
     var peakL: Float { lock.lock(); defer { lock.unlock() }; return _peakL }
     var peakR: Float { lock.lock(); defer { lock.unlock() }; return _peakR }
     var rmsL: Float { lock.lock(); defer { lock.unlock() }; return _rmsL }
     var rmsR: Float { lock.lock(); defer { lock.unlock() }; return _rmsR }
+    var packetsCaptured: UInt64 { lock.lock(); defer { lock.unlock() }; return _packetsCaptured }
+    var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return started }
+    var statusMessage: String { lock.lock(); defer { lock.unlock() }; return _statusMessage }
+
+    private func setStatus(_ msg: String) {
+        lock.lock(); _statusMessage = msg; lock.unlock()
+    }
 
     var activeRate: UInt32 {
         let r = AVAudioSession.sharedInstance().sampleRate
@@ -124,62 +136,107 @@ final class AudioEngine {
 
     func start() {
         audioQueue.async {
-            if !self.observerInstalled {
-                self.observerInstalled = true
+            if !self.observersInstalled {
+                self.observersInstalled = true
                 NotificationCenter.default.addObserver(
                     self, selector: #selector(self.routeChanged),
                     name: AVAudioSession.routeChangeNotification, object: nil
                 )
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(self.engineConfigChanged),
+                    name: .AVAudioEngineConfigurationChange, object: self.engine
+                )
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(self.sessionInterrupted),
+                    name: AVAudioSession.interruptionNotification, object: nil
+                )
             }
             self.configureAndStartLocked()
+            DispatchQueue.main.async { [weak self] in self?.onDevicesChanged?() }
         }
     }
 
     func stop() {
         audioQueue.async {
-            if self.observerInstalled {
-                NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
-                self.observerInstalled = false
+            if self.observersInstalled {
+                NotificationCenter.default.removeObserver(self)
+                self.observersInstalled = false
             }
             if self.tapInstalled {
                 self.engine.inputNode.removeTap(onBus: 0)
                 self.tapInstalled = false
             }
             self.engine.stop()
-            self.started = false
+            self.lock.lock(); self.started = false; self.lock.unlock()
+            self.setStatus("Stopped")
         }
     }
 
     func applySettings() {
         audioQueue.async {
             self.configureAndStartLocked()
+            DispatchQueue.main.async { [weak self] in self?.onDevicesChanged?() }
         }
     }
 
     @objc private func routeChanged() {
         audioQueue.async { [weak self] in
-            guard let self, self.enabled else { return }
+            guard let self, self.enabled, !self.reconfiguring else { return }
             self.configureAndStartLocked()
             DispatchQueue.main.async { [weak self] in self?.onDevicesChanged?() }
         }
     }
 
+    @objc private func engineConfigChanged() {
+        audioQueue.async { [weak self] in
+            guard let self, self.enabled, !self.reconfiguring else { return }
+            self.configureAndStartLocked()
+            DispatchQueue.main.async { [weak self] in self?.onDevicesChanged?() }
+        }
+    }
+
+    @objc private func sessionInterrupted(_ note: Notification) {
+        guard let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeVal),
+              type == .ended else { return }
+        audioQueue.async { [weak self] in
+            guard let self, self.enabled else { return }
+            self.configureAndStartLocked()
+        }
+    }
+
     private func configureAndStartLocked() {
+        reconfiguring = true
+        defer { reconfiguring = false }
+
+        guard enabled else {
+            if tapInstalled {
+                engine.inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            }
+            engine.stop()
+            lock.lock(); started = false; lock.unlock()
+            setStatus("Audio disabled")
+            return
+        }
+
         let s = AVAudioSession.sharedInstance()
         do {
-            let mode: AVAudioSession.Mode = voiceIsolation ? .voiceChat : .measurement
-            try s.setCategory(
-                .playAndRecord,
-                mode: mode,
-                options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
-            )
-            try s.setPreferredSampleRate(targetSampleRate)
-            try s.setPreferredIOBufferDuration(0.01) // ~10ms low-latency buffer
+            // Use .playAndRecord + .videoRecording (works reliably across built-in, USB-C & BT HFP mics).
+            // Never mix output-only .allowBluetoothA2DP into live mic capture!
+            let mode: AVAudioSession.Mode = voiceIsolation ? .voiceChat : .videoRecording
+            try s.setCategory(.playAndRecord, mode: mode, options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers])
+            try? s.setPreferredSampleRate(targetSampleRate)
+            try? s.setPreferredIOBufferDuration(0.01)
+            try s.setActive(true, options: [])
 
             if !selectedInputUID.isEmpty,
                let match = (s.availableInputs ?? []).first(where: { $0.uid == selectedInputUID }) {
                 try? s.setPreferredInput(match)
+            } else if selectedInputUID.isEmpty {
+                try? s.setPreferredInput(nil)
             }
+
             if let port = currentInputPort, let sources = port.dataSources, !sources.isEmpty {
                 let ds = (!selectedDataSource.isEmpty
                     ? sources.first(where: { $0.dataSourceName == selectedDataSource })
@@ -192,6 +249,7 @@ final class AudioEngine {
                     }
                 }
             }
+
             let wantCh = (channelMode == 0) ? 1 : min(2, max(1, s.maximumInputNumberOfChannels))
             if s.maximumInputNumberOfChannels >= wantCh {
                 try? s.setPreferredInputNumberOfChannels(wantCh)
@@ -199,11 +257,16 @@ final class AudioEngine {
             if s.isInputGainSettable {
                 try? s.setInputGain(min(1.0, max(0.0, gain / 2.0)))
             }
-            try s.setActive(true, options: [])
         } catch {
-            // Fallback cleanly on devices refusing measurement mode with BT mic
-            try? s.setCategory(.playAndRecord, mode: .videoRecording, options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers])
-            try? s.setActive(true, options: [])
+            // Safe fallback on restricted audio routes
+            do {
+                try s.setCategory(.record, mode: .default, options: [])
+                try s.setActive(true, options: [])
+            } catch {
+                lock.lock(); started = false; lock.unlock()
+                setStatus("Mic session error: \(error.localizedDescription)")
+                return
+            }
         }
 
         if tapInstalled {
@@ -213,27 +276,39 @@ final class AudioEngine {
         engine.stop()
         engine.reset()
 
-        guard enabled else { started = false; return }
-
         let input = engine.inputNode
         let hwFmt = input.outputFormat(forBus: 0)
-        guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0 else { return }
+        guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0 else {
+            lock.lock(); started = false; lock.unlock()
+            setStatus("No active mic input format (grant mic permission?)")
+            return
+        }
 
         startTime = DispatchTime.now().uptimeNanoseconds
-        let frames: AVAudioFrameCount = 512 // ~10.6 ms at 48 kHz
-        // Passing format: nil lets AVAudioEngine match the live hardware bus format safely,
-        // preventing NSException crashes during USB/Bluetooth mic route changes!
-        input.installTap(onBus: 0, bufferSize: frames, format: nil) { [weak self] buffer, _ in
-            self?.process(buffer)
+        let frames: AVAudioFrameCount = 512
+        var tapErr: NSError?
+        let okTap = CloudeTryObjC({
+            input.installTap(onBus: 0, bufferSize: frames, format: nil) { [weak self] buffer, _ in
+                self?.process(buffer)
+            }
+        }, &tapErr)
+        guard okTap else {
+            lock.lock(); started = false; lock.unlock()
+            setStatus("Mic tap error: \(tapErr?.localizedDescription ?? "failed")")
+            return
         }
         tapInstalled = true
+
         do {
+            engine.prepare()
             try engine.start()
-            started = true
+            lock.lock(); started = true; lock.unlock()
+            setStatus("Live: \(activeInputName) (\(Int(hwFmt.sampleRate)) Hz, \(hwFmt.channelCount)ch)")
         } catch {
             input.removeTap(onBus: 0)
             tapInstalled = false
-            started = false
+            lock.lock(); started = false; lock.unlock()
+            setStatus("Mic engine start failed: \(error.localizedDescription)")
         }
     }
 
@@ -247,7 +322,6 @@ final class AudioEngine {
         let g: Float = muted ? 0 : gain
         let hpf = highPass
 
-        // Simple 1-pole 80 Hz high-pass filter coefficient
         let rc: Float = 1.0 / (2.0 * .pi * 80.0)
         let dt: Float = 1.0 / max(1.0, sr)
         let alpha: Float = rc / (rc + dt)
@@ -269,10 +343,8 @@ final class AudioEngine {
                 let m = (srcCh > 1) ? 0.5 * (sL + sR) : sL
                 sL = m; sR = m
             } else if channelMode == 2 {
-                // Dual mono copies primary mic cleanly to both L and R
                 sR = sL
             }
-            // Soft limiter (prevents harsh digital clipping)
             sL = tanh(sL)
             sR = tanh(sR)
 
@@ -294,6 +366,7 @@ final class AudioEngine {
         _peakL = max(pL, _peakL - 2.0)
         _peakR = max(pR, _peakR - 2.0)
         _rmsL = rL; _rmsR = rR
+        _packetsCaptured &+= 1
         lock.unlock()
 
         let ptsUs = (DispatchTime.now().uptimeNanoseconds - startTime) / 1000

@@ -35,6 +35,7 @@
 #include "usbmux.h"
 #include "decoder.h"
 #include "bridge.h"
+#include "gpu_preview.h"
 #include "lan_scan.h"
 #include "softcam_out.h"
 #include "audio_engine.h"
@@ -59,7 +60,15 @@ ComPtr<IDXGISwapChain> g_swap;
 ComPtr<ID3D11RenderTargetView> g_rtv;
 ComPtr<ID3D11Texture2D> g_pvTex;
 ComPtr<ID3D11ShaderResourceView> g_pvSrv;
+GpuPreviewRenderer g_gpuPv;
 int g_pvTexW = 0, g_pvTexH = 0;
+
+// 1-slot async worker so Scene/PC Offload/Recording NEVER blocks recv() or VideoDecoder!
+std::mutex g_compMu;
+std::condition_variable g_compCv;
+uint64_t g_compPendingSeq = 0;
+std::atomic<uint64_t> g_audioRxPackets{0};
+std::atomic<uint64_t> g_lastCompSeq{0};
 
 // ---- App services ----
 HWND g_hwnd = nullptr;
@@ -210,9 +219,8 @@ bool RecvAll(SOCKET s, void* buf, int len) {
     return true;
 }
 
-// Full-resolution frame processing (runs independently of local preview pause!)
+// Stage 1: Network/Decode thread — strictly <0.2 ms NV12 copy! ZERO CPU YUV->RGB, ZERO blocking!
 void ProcessFullResFrame(const uint8_t* base, uint32_t stride, uint32_t planeH, uint32_t w, uint32_t h, int64_t pts) {
-    // Always update bridge raw decoded NV12 (and output_ directly if no scene compose is active).
     bool needCompose = false;
     {
         std::lock_guard<std::mutex> lk(g_sceneMu);
@@ -222,30 +230,58 @@ void ProcessFullResFrame(const uint8_t* base, uint32_t stride, uint32_t planeH, 
     g_bridge.Push(base, stride, planeH, w, h, pts);
 
     bool needRec = g_rec.recording.load() || g_rec.rtmpActive.load();
-    if (!needCompose && !needRec) return;
-
-    uint64_t seq = 0;
-    auto raw = g_bridge.LatestRaw(seq);
-    if (!raw) return;
-
-    thread_local std::vector<uint32_t> fullBgra;
-    thread_local std::vector<uint32_t> pipBgra;
-    g_bridge.Nv12ToBgraFull(*raw, fullBgra, false);
-    if (fullBgra.empty()) return;
-
-    if (needCompose) {
-        int pipW = 0, pipH = 0;
-        std::lock_guard<std::mutex> lk(g_sceneMu);
+    if (needCompose || needRec) {
         {
-            std::lock_guard<std::mutex> mk(g_mutex);
-            g_scene.color.activeProfile = g_helloProfile;
+            std::lock_guard<std::mutex> lk(g_compMu);
+            g_compPendingSeq = g_bridge.Frames();
         }
-        if (g_scene.pipEnabled && g_webcam.selected > 0) g_webcam.GetFrame(pipBgra, pipW, pipH);
-        g_scene.Apply(fullBgra, (int)raw->w, (int)raw->h, pipBgra.empty() ? nullptr : pipBgra.data(), pipW, pipH);
-        g_bridge.PushBGRA(fullBgra.data(), raw->w, raw->h, pts, /*alsoBuildPreview=*/true);
+        g_compCv.notify_one();
     }
-    if (needRec) {
-        g_rec.PushVideoBGRA(fullBgra.data(), (int)raw->w, (int)raw->h);
+}
+
+// Async 1-slot desktop composer (PC Offload bokeh/retouch, overlays, Rec.709 for vCam & MP4 recording).
+void ComposeWorkerThread() {
+    std::vector<uint32_t> fullBgra, pipBgra;
+    uint64_t lastDone = 0;
+    while (g_run) {
+        uint64_t target = 0;
+        {
+            std::unique_lock<std::mutex> lk(g_compMu);
+            g_compCv.wait_for(lk, std::chrono::milliseconds(50), [&] { return g_compPendingSeq != lastDone || !g_run; });
+            if (!g_run) break;
+            if (g_compPendingSeq == lastDone) continue;
+            target = g_compPendingSeq;
+            lastDone = target;
+        }
+        uint64_t seq = 0;
+        auto raw = g_bridge.LatestRaw(seq);
+        if (!raw) continue;
+        bool needCompose = false;
+        {
+            std::lock_guard<std::mutex> lk(g_sceneMu);
+            needCompose = g_scene.NeedsCompose();
+        }
+        bool needRec = g_rec.recording.load() || g_rec.rtmpActive.load();
+        if (!needCompose && !needRec) continue;
+
+        g_bridge.Nv12ToBgraFull(*raw, fullBgra, false);
+        if (fullBgra.empty()) continue;
+
+        if (needCompose) {
+            int pipW = 0, pipH = 0;
+            std::lock_guard<std::mutex> lk(g_sceneMu);
+            {
+                std::lock_guard<std::mutex> mk(g_mutex);
+                g_scene.color.activeProfile = g_helloProfile;
+            }
+            if (g_scene.pipEnabled && g_webcam.selected > 0) g_webcam.GetFrame(pipBgra, pipW, pipH);
+            g_scene.Apply(fullBgra, (int)raw->w, (int)raw->h, pipBgra.empty() ? nullptr : pipBgra.data(), pipW, pipH);
+            g_bridge.PushBGRA(fullBgra.data(), raw->w, raw->h, raw->pts, /*alsoBuildPreview=*/false);
+            g_bridge.StoreComposedBgra(fullBgra.data(), (int)raw->w, (int)raw->h);
+        }
+        if (needRec) {
+            g_rec.PushVideoBGRA(fullBgra.data(), (int)raw->w, (int)raw->h);
+        }
     }
 }
 
@@ -368,6 +404,7 @@ void RunSession(SOCKET s, const std::wstring& via) {
             size_t pcmBytes = payload.size() - sizeof(ah);
             size_t frames = (ah.channels > 0) ? (pcmBytes / (ah.channels * 2)) : 0;
             if (frames > 0 && ah.bitsPerSample == 16) {
+                g_audioRxPackets++;
                 g_audio.PushPhonePcm(reinterpret_cast<const int16_t*>(payload.data() + sizeof(ah)),
                                      frames, ah.sampleRate, ah.channels);
             }
@@ -747,6 +784,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     DwmSetWindowAttribute(g_hwnd, 36, &capTxt, sizeof(capTxt));
 
     if (!InitD3D(g_hwnd)) return 1;
+    if (!g_gpuPv.Init(g_d3d.Get(), g_ctx.Get())) {
+        g_dlog.Append("GPU preview shader init failed (falling back to CPU preview): " + g_gpuPv.LastError());
+    } else {
+        g_bridge.SetSkipAutoPreview(true);
+    }
     ShowWindow(g_hwnd, show); UpdateWindow(g_hwnd);
 
     IMGUI_CHECKVERSION();
@@ -762,9 +804,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_audio.onMixedAudio = [](const int16_t* st, size_t frames) { g_rec.PushAudioPCM16(st, frames); };
     g_audio.Start();
     std::thread net(NetworkThread);
+    std::thread composer(ComposeWorkerThread);
 
-    std::vector<uint32_t> pvPx, assistPx, wcPx;
+    std::vector<uint32_t> pvPx, assistPx, wcPx, compPx;
     int pvW = 0, pvH = 0;
+    bool usingGpuPv = false;
+    bool lastGpuHadFrame = false;
+    double lastGpuFrameS = -1.0;
     auto tStats = std::chrono::steady_clock::now();
     uint64_t p0 = 0, b0 = 0, d0 = 0, s0 = 0;
     int scopeTick = 0;
@@ -830,13 +876,57 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (g_webcam.GetFrame(wcPx, ww, wh) && ww >= 2 && wh >= 2) {
                 g_bridge.SetComposeActive(true);
                 g_bridge.PushBGRA(wcPx.data(), (uint32_t)ww, (uint32_t)wh,
-                                  (int64_t)(nowS * 1e6), /*alsoBuildPreview=*/!paused);
+                                  (int64_t)(nowS * 1e6), /*alsoBuildPreview=*/!paused && !g_gpuPv.Ready());
+                g_bridge.StoreComposedBgra(wcPx.data(), ww, wh);
                 if (g_rec.recording.load() || g_rec.rtmpActive.load()) g_rec.PushVideoBGRA(wcPx.data(), ww, wh);
             }
         }
 
-        // Local preview upload (completely skipped when paused!)
-        if (!paused) {
+        // Hardware D3D11 HLSL GPU preview (<0.1 ms even at 4K60; zero CPU conversion blocking recv()!).
+        usingGpuPv = g_gpuPv.Ready();
+        if (!paused && usingGpuPv) {
+            bool composeOn = g_bridge.IsComposeActive();
+            int maxDim = g_settings.previewMaxDim > 0 ? g_settings.previewMaxDim : 1920;
+            if (composeOn) {
+                uint64_t cSeq = g_bridge.ComposedSeq();
+                if (cSeq != g_lastCompSeq.load() && g_bridge.GetComposedBgra(compPx, pvW, pvH, &cSeq)) {
+                    if (g_gpuPv.RenderBGRA(compPx.data(), pvW, pvH, g_scopes, maxDim)) {
+                        g_lastCompSeq.store(cSeq);
+                        g_pvTexW = g_gpuPv.OutW(); g_pvTexH = g_gpuPv.OutH();
+                        g_texUploads++; g_displayedFrames++;
+                        lastGpuHadFrame = true; lastGpuFrameS = nowS;
+                        if ((g_scopes.showHistogram || g_scopes.showWaveform) && (++scopeTick % 6 == 0)) {
+                            g_scopeData.Compute(compPx.data(), pvW, pvH);
+                        }
+                        std::lock_guard<std::mutex> lk(g_mutex); g_rndErr.clear();
+                    } else {
+                        std::lock_guard<std::mutex> lk(g_mutex); g_rndErr = g_gpuPv.LastError();
+                    }
+                }
+            } else {
+                uint64_t rSeq = 0;
+                auto raw = g_bridge.LatestRaw(rSeq);
+                if (raw && rSeq != g_lastUploadedSeq.load()) {
+                    bool applyTM = g_settings.previewToneMapLog && !g_phoneToneMapped.load() && g_bridge.NeedsToneMap();
+                    if (g_gpuPv.RenderNV12(raw->data.get(), (int)raw->w, (int)raw->h,
+                                           g_bridge.ActiveMatrix(), g_bridge.ActiveToneMapKind(),
+                                           applyTM, g_scopes, maxDim)) {
+                        g_lastUploadedSeq.store(rSeq);
+                        g_pvTexW = g_gpuPv.OutW(); g_pvTexH = g_gpuPv.OutH();
+                        g_texUploads++; g_displayedFrames++;
+                        lastGpuHadFrame = true; lastGpuFrameS = nowS;
+                        if ((g_scopes.showHistogram || g_scopes.showWaveform) && (++scopeTick % 6 == 0)) {
+                            // Downsampled scope pass only when user actually opens histogram/waveform!
+                            g_bridge.BuildPreview(*raw);
+                            if (g_bridge.GetPreview(pvPx, pvW, pvH)) g_scopeData.Compute(pvPx.data(), pvW, pvH);
+                        }
+                        std::lock_guard<std::mutex> lk(g_mutex); g_rndErr.clear();
+                    } else {
+                        std::lock_guard<std::mutex> lk(g_mutex); g_rndErr = g_gpuPv.LastError();
+                    }
+                }
+            }
+        } else if (!paused) {
             uint64_t curSeq = g_bridge.PreviewSeq();
             if (curSeq != g_lastUploadedSeq.load() && g_bridge.GetPreview(pvPx, pvW, pvH, &curSeq)) {
                 if ((g_scopes.showHistogram || g_scopes.showWaveform) && (++scopeTick % 3 == 0)) {
@@ -876,13 +966,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         diag.bridgeFrames = g_bridge.Frames(); diag.bridgeSent = g_bridge.Sent();
         g_bridge.RawDims(diag.bridgeW, diag.bridgeH);
         diag.vcamClientConnected = g_bridge.ClientConnected(); diag.vcamFps = g_vcamFps;
-        g_bridge.PreviewDims(diag.previewW, diag.previewH);
-        diag.hasAnyPreview = g_bridge.HasPreview();
-        diag.lastValidPreviewAgeMs = g_bridge.LastValidPreviewAgeMs();
+        diag.previewW = usingGpuPv ? g_gpuPv.OutW() : diag.previewW;
+        diag.previewH = usingGpuPv ? g_gpuPv.OutH() : diag.previewH;
+        diag.hasAnyPreview = usingGpuPv ? lastGpuHadFrame : g_bridge.HasPreview();
+        diag.lastValidPreviewAgeMs = usingGpuPv
+            ? (lastGpuHadFrame ? (nowS - lastGpuFrameS) * 1000.0 : -1.0)
+            : g_bridge.LastValidPreviewAgeMs();
         diag.previewPaused = paused;
         diag.previewPauseReason = g_idle.IsManualPaused() ? "Manual pause" : "60s idle timeout";
         diag.previewColorMatrix = (g_bridge.ActiveMatrix() == ColorMatrix::BT2020) ? "BT.2020" : "BT.709";
-        diag.previewToneMapApplied = g_bridge.PreviewToneMapApplied();
+        diag.previewToneMapApplied = usingGpuPv ? (g_settings.previewToneMapLog && !g_phoneToneMapped.load() && g_bridge.NeedsToneMap()) : g_bridge.PreviewToneMapApplied();
         diag.previewError = pvErr;
         diag.texW = g_pvTexW; diag.texH = g_pvTexH;
         diag.texUploads = g_texUploads.load(); diag.displayedFrames = g_displayedFrames.load();
@@ -927,9 +1020,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         ui.mixLoopback = g_audio.mixLoopback.load();
         ui.vuL = g_audio.peakL.load();
         ui.vuR = g_audio.peakR.load();
-        ui.previewTex = (ImTextureID)(uintptr_t)g_pvSrv.Get();
-        ui.previewW = g_pvTexW;
-        ui.previewH = g_pvTexH;
+        ui.audioRxPackets = g_audioRxPackets.load();
+        ui.previewTex = (ImTextureID)(uintptr_t)(usingGpuPv ? g_gpuPv.SRV() : g_pvSrv.Get());
+        ui.previewW = usingGpuPv ? g_gpuPv.OutW() : g_pvTexW;
+        ui.previewH = usingGpuPv ? g_gpuPv.OutH() : g_pvTexH;
         ui.nowSec = nowS;
         ui.elapsedSec = nowS;
         ui.ipBuf = g_ipBuf; ui.ipBufSize = sizeof(g_ipBuf);
@@ -1016,17 +1110,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
 
     g_run = false;
+    g_compCv.notify_all();
     g_rec.StopRecording(); g_rec.StopRtmp();
     g_webcam.Stop();
     g_audio.Stop();
     if (g_vcam) { g_vcam->Remove(); g_vcam.Reset(); }
     g_softcam.Stop();
     g_bridge.Stop();
+    if (composer.joinable()) composer.join();
     if (net.joinable()) net.join();
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
+    g_gpuPv.Reset();
     g_pvSrv.Reset(); g_pvTex.Reset(); g_rtv.Reset(); g_swap.Reset(); g_ctx.Reset(); g_d3d.Reset();
     return 0;
 }

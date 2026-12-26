@@ -214,6 +214,8 @@ final class StreamEngine: ObservableObject {
     private let countLock = NSLock()
     private var capCount = 0, encCount = 0, dropCount = 0
     private var droppedFps = 0, capFps = 0, encFps = 0
+    private var audioTxPackets: UInt64 = 0
+    private var micPermissionDenied = false
     private var encW = 0, encH = 0
     private var active10Bit = false
     private var configInFlight = false
@@ -245,7 +247,9 @@ final class StreamEngine: ObservableObject {
         }
         audio.onAudio = { [weak self] pcm, sr, ch, pts in
             guard let self, self.server.isConnected else { return }
-            self.server.send(makeAudioPacket(pcm16: pcm, sampleRate: sr, channels: ch, ptsUs: pts), droppable: true)
+            if self.server.send(makeAudioPacket(pcm16: pcm, sampleRate: sr, channels: ch, ptsUs: pts), droppable: true) {
+                self.countLock.lock(); self.audioTxPackets &+= 1; self.countLock.unlock()
+            }
         }
         audio.onDevicesChanged = { [weak self] in self?.refreshAudioLists(); self?.sendState() }
         camera.onNeedReconfigure = { [weak self] in self?.reconfigure() }
@@ -365,9 +369,13 @@ final class StreamEngine: ObservableObject {
         camera.requestAccess { [weak self] ok in
             guard let self else { return }
             if ok {
-                self.audio.requestAccess { _ in
-                    self.audio.start()
+                self.audio.requestAccess { ok in
+                    self.micPermissionDenied = !ok
+                    if ok {
+                        self.audio.start()
+                    }
                     self.refreshAudioLists()
+                    self.sendState()
                 }
                 self.server.start()
                 self.started = true
@@ -840,6 +848,11 @@ final class StreamEngine: ObservableObject {
             "audioEnabled": audioEnabled, "audioMuted": audioMuted, "audioGain": audioGain,
             "audioHPF": audioHPF, "audioVoiceIso": audioVoiceIso,
             "audioRate": Int(audioSampleRate), "audioChMode": audioChannelMode,
+            "audioRunning": audio.isRunning,
+            "audioActiveMic": audio.activeInputName,
+            "audioStatus": micPermissionDenied ? "Mic permission denied (iPhone Settings > CloudeCam)" : audio.statusMessage,
+            "audioPackets": Int(audio.packetsCaptured),
+            "metalRetouch": effects.metalRetouchActive,
             "micUID": selectedMicUID, "micUIDs": micOptions.map(\.uid), "micNames": micOptions.map(\.name),
             "micSource": selectedDataSource, "micSources": micDataSources,
             "micPolar": selectedPolar, "micPolars": micPolars,

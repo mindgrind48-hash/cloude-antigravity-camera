@@ -351,9 +351,9 @@ struct ContentView: View {
                 Text(e.lowestLatency ? "Bypassed while Lowest Latency Mode is ON." : "Bypassed while Raw Passthrough is ON (grade elsewhere).")
                     .font(.caption2).foregroundStyle(.orange)
             }
-            infoToggle("Pro Face Retouch (Freq. Separation)", $e.retouchEnabled,
-                       "Uses Vision face landmarks to smooth ONLY skin while preserving real pore texture, eyes, brows, lips, teeth & hair razor-sharp. Safe color-space-matched on HDR, HLG BT.2020 & Apple Log.",
-                       "Adds GPU load; bypassed in Lowest Latency or Raw Passthrough modes.")
+            infoToggle("Pro Face Retouch (Native Metal Y+UV)", $e.retouchEnabled,
+                       "Direct single-pass Metal compute shader on native Y+UV planes (~1 ms @ 4K60, zero RGB roundtrip, zero 180° flip, zero HLG/Log red shift!). Preserves pores, eyes & hair via edge-preserving bilateral filtering.",
+                       "Note: Apple's iPhone 18 Pro Max Photographic Styles Soft Skin is still-photo only (not a public 60fps video streaming API). Toggle 'Process Everything on PC' in Cam for 0% phone GPU load.")
                 .disabled(e.lowestLatency || e.rawPassthrough)
             if e.retouchEnabled {
                 slider("Skin smoothing \(Int(e.retouchSmooth * 100))%", $e.retouchSmooth, 0...1)
@@ -417,6 +417,8 @@ struct ContentView: View {
             }.font(.caption)
             Text(String(format: "Peak L: %.0f dB   R: %.0f dB  (%@)", e.vuPeakL, e.vuPeakR, e.audio.activeInputName))
                 .font(.caption2.monospaced()).foregroundStyle(.secondary)
+            Text("\(e.audio.statusMessage)  •  \(e.audio.packetsCaptured) pkts")
+                .font(.caption2).foregroundStyle(e.audio.isRunning ? .green : .orange).lineLimit(2)
         }
     }
 

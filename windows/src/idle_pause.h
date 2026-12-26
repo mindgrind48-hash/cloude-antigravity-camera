@@ -13,7 +13,7 @@ struct StudioSettings {
     bool autoPausePreview = true;
     int pauseTimeoutSec = 60;       // 30 / 60 / 90 / 120 / Custom (5..3600)
     bool previewToneMapLog = true;  // Preview-only Log -> Rec.709 curve
-    int previewMaxDim = 1280;       // 640 / 960 / 1280 / 1920
+    int previewMaxDim = 1920;       // 640 / 960 / 1280 / 1920 / 3840 (GPU HLSL = zero latency cost!)
     bool inspectorOpen = true;
     bool showDiagnostics = false;
 };
@@ -41,7 +41,7 @@ inline StudioSettings LoadStudioSettings(const std::wstring& path = StudioSettin
         if (k == "autoPausePreview") s.autoPausePreview = (iv != 0);
         else if (k == "pauseTimeoutSec") s.pauseTimeoutSec = std::clamp(iv, 5, 3600);
         else if (k == "previewToneMapLog") s.previewToneMapLog = (iv != 0);
-        else if (k == "previewMaxDim") s.previewMaxDim = std::clamp(iv, 480, 1920);
+        else if (k == "previewMaxDim") s.previewMaxDim = std::clamp(iv, 480, 3840);
         else if (k == "inspectorOpen") s.inspectorOpen = (iv != 0);
     }
     return s;
@@ -53,7 +53,7 @@ inline void SaveStudioSettings(const StudioSettings& s, const std::wstring& path
     f << "autoPausePreview=" << (s.autoPausePreview ? 1 : 0) << "\n";
     f << "pauseTimeoutSec=" << std::clamp(s.pauseTimeoutSec, 5, 3600) << "\n";
     f << "previewToneMapLog=" << (s.previewToneMapLog ? 1 : 0) << "\n";
-    f << "previewMaxDim=" << std::clamp(s.previewMaxDim, 480, 1920) << "\n";
+    f << "previewMaxDim=" << std::clamp(s.previewMaxDim, 480, 3840) << "\n";
     f << "inspectorOpen=" << (s.inspectorOpen ? 1 : 0) << "\n";
 }
 

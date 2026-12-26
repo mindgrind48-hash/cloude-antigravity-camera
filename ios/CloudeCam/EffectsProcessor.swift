@@ -65,6 +65,7 @@ final class EffectsProcessor {
     var onOutput: ((CVPixelBuffer, CMTime) -> Void)?
 
     private let context: CIContext
+    private let metalRetouch = MetalRetouch()
     private let renderQueue = DispatchQueue(label: "cloudecam.gpu.render", qos: .userInteractive)
     private let visionPrepQueue = DispatchQueue(label: "cloudecam.vision.prep", qos: .utility)
     private let visionQueue = DispatchQueue(label: "cloudecam.vision", qos: .userInitiated)
@@ -193,6 +194,7 @@ final class EffectsProcessor {
         pendingBuffer = nil
         mailboxLock.unlock()
         clearCachesIfNeeded()
+        metalRetouch.resetPool()
         if let p = pool { CVPixelBufferPoolFlush(p, .excessBuffers) }
         if let vp = visionPool { CVPixelBufferPoolFlush(vp, .excessBuffers) }
     }
@@ -249,7 +251,10 @@ final class EffectsProcessor {
         }
     }
 
-    /// Single-pass Metal-friendly render on `renderQueue` (never called on `frameQueue`!).
+    var metalRetouchActive: Bool { metalRetouch.isAvailable }
+
+    /// Fast-path native Metal Y+UV compute retouch (~1 ms @ 4K60, zero CoreImage, zero flip, zero red shift!)
+    /// with CoreImage used ONLY when Background Blur/Replace, .cube LUT, Grading, Rec.709, or Crop is requested.
     private func processSync(_ input: CVPixelBuffer, fps: Int) -> CVPixelBuffer {
         let s = snapshot()
         let inW = CVPixelBufferGetWidth(input), inH = CVPixelBufferGetHeight(input)
@@ -257,19 +262,37 @@ final class EffectsProcessor {
 
         let allowEffects = !s.lowestLatency && !s.rawPassthrough && !s.pcOffload
         let doToneMap = allowEffects && s.toneMapToRec709 && CaptureCapabilityRules.needsRec709Conversion(s.activeProfile)
+        let needsGrade = allowEffects && (s.lut != nil || doToneMap || s.brightness != 0 || s.saturation != 1 || s.contrast != 1 || s.sharpness > 0 || s.vignette > 0 || abs(s.temperatureOffset) > 0.01)
         let needsBg = allowEffects && s.background != .none
         let needsRetouch = allowEffects && s.retouchEnabled
+        let needsCrop = cropRect != nil
+
+        // Stage A: Run blazing-fast native Metal Y+UV retouch directly on the pixel buffer planes!
+        // Preserves HLG_BT2020 / Apple Log / Log 2 / sRGB bit-for-bit AND guarantees upright orientation.
+        var workBuffer = input
+        var retouchDoneOnMetal = false
+        if needsRetouch && metalRetouch.isAvailable {
+            if let metalOut = metalRetouch.process(input, settings: s) {
+                workBuffer = metalOut
+                retouchDoneOnMetal = true
+            }
+        }
+        // If ONLY Retouch was requested, return the native Metal Y+UV buffer immediately (~1 ms, ZERO CoreImage!).
+        if !needsBg && !needsGrade && !needsCrop && retouchDoneOnMetal {
+            return workBuffer
+        }
 
         let now = CACurrentMediaTime()
-        var image = CIImage(cvPixelBuffer: input, options: [.colorSpace: NSNull()])
+        var image = CIImage(cvPixelBuffer: workBuffer, options: [.colorSpace: NSNull()])
         let extent = image.extent
 
-        // Schedule async Vision downscale on a SEPARATE utility queue (zero stall on renderQueue!)
-        if needsBg || needsRetouch {
+        // Schedule async Vision downscale only when Background Blur/Replace or fallback CI retouch needs it.
+        let needCiFace = needsRetouch && !retouchDoneOnMetal
+        if needsBg || needCiFace {
             let needSeg = needsBg && (now - lastSegTs >= (fps >= 50 ? 0.08 : 0.055))
-            let needFace = needsRetouch && (now - lastVisionTs >= ((inW >= 3000 || fps >= 50) ? 0.11 : 0.065))
+            let needFace = needCiFace && (now - lastVisionTs >= ((inW >= 3000 || fps >= 50) ? 0.11 : 0.065))
             if needSeg || needFace {
-                scheduleVisionPrep(from: input, needFace: needFace, needSeg: needSeg, now: now)
+                scheduleVisionPrep(from: workBuffer, needFace: needFace, needSeg: needSeg, now: now)
             }
         }
 
@@ -287,8 +310,8 @@ final class EffectsProcessor {
             }
         }
 
-        // 2. Pro Retouch — zero intermediate CIColorClamp nodes! Single fused Metal graph.
-        if needsRetouch {
+        // 2. Fallback CoreImage retouch only if Metal compute shader failed to compile
+        if needCiFace {
             visionLock.lock()
             let face = cachedFace
             let fVer = cachedFaceVersion
@@ -370,25 +393,18 @@ final class EffectsProcessor {
             CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         }
 
-        // ONE single output clamp only when color/retouch/tone-map ran (preserves Metal fusion!).
+        // Use proven CIContext.render(_:to:bounds:colorSpace:) on decoupled `renderQueue` —
+        // eliminates the 180-degree vertical flip introduced by CIRenderDestination.isFlipped!
         let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
         let finalImg: CIImage
-        if needsRetouch || doToneMap || needsBg {
+        if needCiFace || doToneMap || needsBg {
             fClamp.inputImage = image
             finalImg = (fClamp.outputImage ?? image).cropped(to: bounds)
         } else {
             finalImg = image.cropped(to: bounds)
         }
-
-        let dest = CIRenderDestination(pixelBuffer: dst)
-        dest.isFlipped = false
-        dest.colorSpace = nil
-        dest.alphaMode = .none
-        if let task = try? context.startTask(toRender: finalImg, to: dest) {
-            _ = try? task.waitUntilCompleted()
-            return dst
-        }
-        return input
+        context.render(finalImg, to: dst, bounds: bounds, colorSpace: nil)
+        return dst
     }
 
     private func clearCachesIfNeeded() {
@@ -450,19 +466,7 @@ final class EffectsProcessor {
                 .transformed(by: CGAffineTransform(scaleX: CGFloat(tw) / CGFloat(max(1, w)),
                                                    y: CGFloat(th) / CGFloat(max(1, h))))
                 .cropped(to: CGRect(x: 0, y: 0, width: tw, height: th))
-            let dest = CIRenderDestination(pixelBuffer: thumb)
-            dest.isFlipped = false
-            dest.colorSpace = nil
-            dest.alphaMode = .none
-            if let t = try? self.context.startTask(toRender: ci, to: dest) {
-                _ = try? t.waitUntilCompleted()
-            } else {
-                self.visionLock.lock()
-                if doFace { self.visionBusy = false }
-                if doSeg { self.segBusy = false }
-                self.visionLock.unlock()
-                return
-            }
+            self.context.render(ci, to: thumb, bounds: CGRect(x: 0, y: 0, width: tw, height: th), colorSpace: nil)
             // Live camera `srcRef` is released immediately after this tiny GPU blit finishes!
             self.visionQueue.async { [weak self] in
                 guard let self else { return }

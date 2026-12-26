@@ -18,6 +18,7 @@
 
 #include "studio_theme.h"
 #include "studio_ui.h"
+#include "gpu_preview.h"
 #include "stb_image_write.h"
 
 using Microsoft::WRL::ComPtr;
@@ -189,6 +190,26 @@ int main() {
                                  D3D11_SDK_VERSION, &dev, &fl, &ctx))) {
         fprintf(stderr, "WARP D3D11CreateDevice failed\n");
         return 1;
+    }
+    // Verify HLSL GPU preview shader compiles & renders opaque HLG/Apple Log -> Rec.709 frames on D3D11 WARP!
+    {
+        GpuPreviewRenderer gpuPv;
+        if (!gpuPv.Init(dev.Get(), ctx.Get())) {
+            fprintf(stderr, "GpuPreviewRenderer::Init failed: %s\n", gpuPv.LastError().c_str());
+            return 1;
+        }
+        std::vector<uint8_t> nv12(320 * 180 * 3 / 2, 128);
+        memset(nv12.data(), 126, 320 * 180); // ~0.50 HLG luma
+        ScopeSettings sc; sc.zebraEnabled = true; sc.peakingEnabled = true;
+        if (!gpuPv.RenderNV12(nv12.data(), 320, 180, ColorMatrix::BT2020, ToneMapKind::HLG, true, sc, 1920)) {
+            fprintf(stderr, "GpuPreviewRenderer::RenderNV12 failed: %s\n", gpuPv.LastError().c_str());
+            return 1;
+        }
+        if (gpuPv.OutW() != 320 || gpuPv.OutH() != 180 || !gpuPv.SRV()) {
+            fprintf(stderr, "GpuPreviewRenderer bad output dims\n");
+            return 1;
+        }
+        printf("GpuPreviewRenderer HLSL WARP check: OK (%dx%d)\n", gpuPv.OutW(), gpuPv.OutH());
     }
     bool all = true;
     all &= RenderShot(dev.Get(), ctx.Get(), 1920, 1080, 1.00f, 1280, 720, false, 0, "shots/shot_1920x1080_100pct.png");

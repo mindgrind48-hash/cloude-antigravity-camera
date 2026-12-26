@@ -72,9 +72,10 @@ public:
 
     void SetPreviewEnabled(bool en) { previewEnabled_.store(en); }
     bool IsPreviewEnabled() const { return previewEnabled_.load(); }
+    void SetSkipAutoPreview(bool skip) { skipAutoPreview_.store(skip); }
 
     void SetPreviewMaxDim(int maxDim) {
-        previewMaxDim_.store(std::clamp(maxDim, 480, 1920));
+        previewMaxDim_.store(std::clamp(maxDim, 480, 3840));
     }
     int PreviewMaxDim() const { return previewMaxDim_.load(); }
 
@@ -149,8 +150,8 @@ public:
         }
         cv_.notify_all();
 
-        // Build preview ONLY when preview is active (skipped completely during 60s idle pause).
-        if (previewEnabled_.load() && !composeActive_.load()) {
+        // Build CPU preview ONLY when preview is active AND GPU shader renderer isn't handling it.
+        if (previewEnabled_.load() && !composeActive_.load() && !skipAutoPreview_.load()) {
             auto now = std::chrono::steady_clock::now();
             if (now - lastPreview_ >= std::chrono::milliseconds(16)) {
                 lastPreview_ = now;
@@ -217,7 +218,7 @@ public:
             outFrames_++;
         }
         cv_.notify_all();
-        if (alsoBuildPreview && previewEnabled_.load()) {
+        if (alsoBuildPreview && previewEnabled_.load() && !skipAutoPreview_.load()) {
             UpdatePreviewFromBGRA(bgra, (int)w, (int)h, false);
         }
     }
@@ -400,6 +401,27 @@ public:
         return true;
     }
 
+    /// Store composed BGRA snapshot for GPU shader upload (avoids CPU resize/memcpy on recv thread!).
+    void StoreComposedBgra(const uint32_t* bgra, int w, int h) {
+        if (!bgra || w < 2 || h < 2) return;
+        std::lock_guard<std::mutex> lk(compMu_);
+        compBgra_.assign(bgra, bgra + (size_t)w * h);
+        compW_ = w; compH_ = h; compSeq_++;
+    }
+
+    bool GetComposedBgra(std::vector<uint32_t>& out, int& w, int& h, uint64_t* outSeq = nullptr) const {
+        std::lock_guard<std::mutex> lk(compMu_);
+        if (compBgra_.empty()) return false;
+        out = compBgra_; w = compW_; h = compH_;
+        if (outSeq) *outSeq = compSeq_;
+        return true;
+    }
+
+    uint64_t ComposedSeq() const {
+        std::lock_guard<std::mutex> lk(compMu_);
+        return compSeq_;
+    }
+
     uint64_t PreviewSeq() const {
         std::lock_guard<std::mutex> lk(pm_);
         return previewSeq_;
@@ -494,6 +516,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> previewEnabled_{true};
+    std::atomic<bool> skipAutoPreview_{false};
     std::atomic<bool> composeActive_{false};
     std::atomic<bool> previewToneMap_{true};
     std::atomic<int> previewMaxDim_{1280};
@@ -518,6 +541,11 @@ private:
     std::vector<uint32_t> preview_;
     int pw_ = 0, ph_ = 0;
     uint64_t previewSeq_ = 0;
+
+    mutable std::mutex compMu_;
+    std::vector<uint32_t> compBgra_;
+    int compW_ = 0, compH_ = 0;
+    uint64_t compSeq_ = 0;
     bool hasPreview_ = false;
     bool previewToneMapped_ = false;
     std::chrono::steady_clock::time_point lastValidPreviewTp_{};
