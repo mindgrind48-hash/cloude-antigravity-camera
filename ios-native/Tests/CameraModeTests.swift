@@ -5,7 +5,7 @@ final class CameraModeTests: XCTestCase {
     func testCaptureModesAreDistinctAndStable() {
         XCTAssertEqual(CameraCaptureMode.photo.rawValue, "PHOTO")
         XCTAssertEqual(CameraCaptureMode.video.rawValue, "VIDEO")
-        XCTAssertEqual(Set(CameraCaptureMode.allCases.map(\.rawValue)).count, 2)
+        XCTAssertEqual(Set(CameraCaptureMode.allCases.map(\.rawValue)).count, CameraCaptureMode.allCases.count)
     }
 
     func testVideoModesRecordVideo() {
