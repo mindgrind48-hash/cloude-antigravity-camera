@@ -54,6 +54,9 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var portraitSupported = false
     @Published private(set) var rawCaptureSupported = false
     @Published var rawCaptureEnabled = false
+    @Published private(set) var livePhotoSupported = false
+    @Published var livePhotoEnabled = false
+    @Published private(set) var isCapturingPhoto = false
     @Published private(set) var simulatedApertureRange: ClosedRange<Float> = 2...16
     @Published var simulatedAperture: Float = 2.8
     @Published private(set) var lastPhoto: UIImage?
@@ -72,6 +75,13 @@ final class CameraManager: NSObject, ObservableObject {
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var previewRotationObservation: NSKeyValueObservation?
     private var captureRotationObservation: NSKeyValueObservation?
+
+    // The capture button is locked to one still capture at a time so these
+    // delegate results always belong to the same Live Photo request.
+    private var pendingLivePhotoRequested = false
+    private var pendingLivePhotoStillData: Data?
+    private var pendingLivePhotoThumbnail: UIImage?
+    private var pendingLivePhotoMovieURL: URL?
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -160,6 +170,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.photoOutput.isAppleProRAWEnabled = true
             }
             let rawAvailable = !self.photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+            let livePhotoAvailable = self.photoOutput.isLivePhotoCaptureSupported
+            self.photoOutput.isLivePhotoCaptureEnabled = livePhotoAvailable
             let cinematicCapability: (Bool, Float, Float, Float)
             if #available(iOS 26.0, *), input.isCinematicVideoCaptureSupported {
                 let format = device.activeFormat
@@ -181,6 +193,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.portraitSupported = portraitAvailable
                 self.rawCaptureSupported = rawAvailable
                 if !rawAvailable { self.rawCaptureEnabled = false }
+                self.livePhotoSupported = livePhotoAvailable
+                if !livePhotoAvailable { self.livePhotoEnabled = false }
                 self.simulatedApertureRange = cinematicCapability.1...cinematicCapability.2
                 self.simulatedAperture = cinematicCapability.3
                 self.refreshZoomPresets(for: device)
@@ -344,7 +358,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func takePhoto() {
-        guard isReady, !isRecording else { return }
+        guard isReady, !isRecording, !isCapturingPhoto else { return }
         let rawType = rawCaptureEnabled
             ? (photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
                 AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
@@ -371,6 +385,24 @@ final class CameraManager: NSObject, ObservableObject {
             captureMode == .portrait &&
             photoOutput.isPortraitEffectsMatteDeliveryEnabled
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
+
+        let shouldCaptureLivePhoto = livePhotoEnabled &&
+            livePhotoSupported &&
+            !rawCaptureEnabled &&
+            photoOutput.isLivePhotoCaptureEnabled
+
+        pendingLivePhotoRequested = shouldCaptureLivePhoto
+        pendingLivePhotoStillData = nil
+        pendingLivePhotoThumbnail = nil
+        pendingLivePhotoMovieURL = nil
+
+        if shouldCaptureLivePhoto {
+            settings.livePhotoMovieFileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("GemCamera-Live-\\(UUID().uuidString).mov")
+        }
+
+        isCapturingPhoto = true
+
         if activeDevice?.hasFlash == true {
             switch flashMode {
             case .off: settings.flashMode = .off
@@ -449,6 +481,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.photoOutput.isPortraitEffectsMatteDeliveryEnabled =
                 self.photoOutput.isPortraitEffectsMatteDeliverySupported
             let portraitAvailable = self.photoOutput.isPortraitEffectsMatteDeliverySupported
+            let livePhotoAvailable = self.photoOutput.isLivePhotoCaptureSupported
+            self.photoOutput.isLivePhotoCaptureEnabled = livePhotoAvailable
 
             let proRAWAvailable = self.photoOutput.isAppleProRAWSupported
             if proRAWAvailable && !self.photoOutput.isAppleProRAWEnabled {
@@ -480,6 +514,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.portraitSupported = portraitAvailable
                 self.rawCaptureSupported = rawAvailable
                 if !rawAvailable { self.rawCaptureEnabled = false }
+                self.livePhotoSupported = livePhotoAvailable
+                if !livePhotoAvailable { self.livePhotoEnabled = false }
                 self.simulatedApertureRange = apertureRange
                 self.simulatedAperture = aperture
                 if self.captureMode == .cinematic && !keepCinematic {
@@ -599,6 +635,46 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    private func saveLivePhoto(_ imageData: Data, movieURL: URL, thumbnail: UIImage?) {
+        let save: () -> Void = { [weak self] in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, data: imageData, options: nil)
+                let videoOptions = PHAssetResourceCreationOptions()
+                videoOptions.shouldMoveFile = true
+                request.addResource(with: .pairedVideo, fileURL: movieURL, options: videoOptions)
+            }) { success, error in
+                DispatchQueue.main.async {
+                    if success {
+                        self?.lastPhoto = thumbnail ?? UIImage(data: imageData)
+                    } else {
+                        try? FileManager.default.removeItem(at: movieURL)
+                        self?.errorMessage = error?.localizedDescription ?? "Could not save the Live Photo."
+                    }
+                }
+            }
+        }
+
+        switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
+        case .authorized, .limited:
+            save()
+        case .notDetermined:
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                if status == .authorized || status == .limited {
+                    save()
+                } else {
+                    try? FileManager.default.removeItem(at: movieURL)
+                    DispatchQueue.main.async {
+                        self?.errorMessage = "Allow Gem Camera to add photos in Settings."
+                    }
+                }
+            }
+        default:
+            try? FileManager.default.removeItem(at: movieURL)
+            errorMessage = "Allow Gem Camera to add photos in Settings."
+        }
+    }
+
     private func saveVideo(at url: URL) {
         PHPhotoLibrary.shared().performChanges({
             PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
@@ -630,7 +706,60 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             return
         }
         let thumbnail = photo.previewCGImageRepresentation().map { UIImage(cgImage: $0) }
-        savePhotoData(data, thumbnail: thumbnail)
+        if pendingLivePhotoRequested {
+            pendingLivePhotoStillData = data
+            pendingLivePhotoThumbnail = thumbnail
+        } else {
+            savePhotoData(data, thumbnail: thumbnail)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
+                     duration: CMTime,
+                     photoDisplayTime: CMTime,
+                     resolvedSettings: AVCaptureResolvedPhotoSettings,
+                     error: Error?) {
+        if let error {
+            DispatchQueue.main.async {
+                self.errorMessage = "Live Photo video could not be processed: \\(error.localizedDescription)"
+            }
+            return
+        }
+        pendingLivePhotoMovieURL = outputFileURL
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+                     error: Error?) {
+        if pendingLivePhotoRequested {
+            if let data = pendingLivePhotoStillData,
+               let movieURL = pendingLivePhotoMovieURL {
+                saveLivePhoto(data, movieURL: movieURL, thumbnail: pendingLivePhotoThumbnail)
+            } else if let data = pendingLivePhotoStillData {
+                savePhotoData(data, thumbnail: pendingLivePhotoThumbnail)
+                if let movieURL = pendingLivePhotoMovieURL {
+                    try? FileManager.default.removeItem(at: movieURL)
+                }
+            } else if let movieURL = pendingLivePhotoMovieURL {
+                try? FileManager.default.removeItem(at: movieURL)
+                DispatchQueue.main.async {
+                    self.errorMessage = error?.localizedDescription ?? "Live Photo capture failed."
+                }
+            }
+        } else if let error {
+            DispatchQueue.main.async {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+
+        pendingLivePhotoRequested = false
+        pendingLivePhotoStillData = nil
+        pendingLivePhotoThumbnail = nil
+        pendingLivePhotoMovieURL = nil
+        DispatchQueue.main.async {
+            self.isCapturingPhoto = false
+        }
     }
 }
 
