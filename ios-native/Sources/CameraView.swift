@@ -210,8 +210,10 @@ struct CameraView: View {
                         .tracking(1.1)
                         .foregroundStyle(camera.captureMode == mode ? .yellow : .white.opacity(0.72))
                 }
-                .disabled(mode == .cinematic && !camera.cinematicSupported)
-                .opacity(mode == .cinematic && !camera.cinematicSupported ? 0.35 : 1)
+                .disabled((mode == .cinematic && !camera.cinematicSupported) ||
+                          (mode == .portrait && !camera.portraitSupported))
+                .opacity(((mode == .cinematic && !camera.cinematicSupported) ||
+                          (mode == .portrait && !camera.portraitSupported)) ? 0.35 : 1)
             }
         }
     }
