@@ -231,8 +231,11 @@ struct CameraView: View {
             }
             .font(.system(size: 13))
             .tint(.yellow)
+            .disabled(camera.manualExposureEnabled)
 
-            Text(String(format: "EXPOSURE  %+.1f EV", camera.exposureBias))
+            Text(camera.manualExposureEnabled
+                 ? "EXPOSURE  MANUAL"
+                 : String(format: "EXPOSURE  %+.1f EV", camera.exposureBias))
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .tracking(1.2)
                 .foregroundStyle(.white.opacity(0.8))
